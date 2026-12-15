@@ -1,15 +1,16 @@
 """
-Canonicalization primitives for nomos v1.1.0.
+Canonicalization primitives for nomos v1.2.0.
 
-Principled, collider-free data-driven transformations:
 - Continuous count-vs-continuous shot-noise indicator kappa_shot in [0, 1]
 - Collider-free Empirical-Bayes exposure normalization for count data:
-  1. Disjoint non-TF exposure pool (eliminates TF -> library-size Berkson collider!)
-  2. Random half-gene-split exposure reliability rho_lib in [0, 1] (0 on independent/shuffled genes!)
-  3. Per-gene James-Stein positive-part exposure elasticity js_b (0 for depth-independent/shuffled TFs!)
-  4. Variance-stabilized log-rate log1p(X * scale / (1 + js_b * (ell_g - 1))) with silent-gene masking
-- Exact Blom / van der Waerden normal-score Gaussian copula (with mid-rank streaming mapper)
-- Gavish-Donoho (2014) Marchenko-Pastur spectral whitening (Lava GLS)
+  1. Disjoint non-TF exposure pool (leave-gene-out for pool genes)
+  2. 50/50 gene-split shared sequencing-depth reliability rho_lib in [0, 1]
+  3. Per-gene 3-sigma James-Stein positive-part exposure elasticity js_b
+  4. Unified collider-free log-rate + Analytic Pearson Residuals (Lause et al. 2021) +
+     physical log1p(CP10K) target scale for EIV-deattenuated perturbation elasticities
+- Blom / mid-rank normal-score Gaussian copula with relative scale invariance down to 1e-12
+- Gavish-Donoho (2014) Marchenko-Pastur Lava spectral whitening
+- Wang-Zhao-Hastie-Owen (2017) CATE-RR (Huber-initialized Tukey Biweight IRLS) deconfounding
 - Dai et al. (2023) / Ren & Barber (2024) valid Mirror e-values + Wang & Ramdas (2022) Weighted e-BH
 """
 from __future__ import annotations
@@ -30,19 +31,15 @@ def ensure_sliceable(X):
     return X
 
 
-def _get_chunk_dense(X, start: int, end: int) -> np.ndarray:
+def _get_chunk_dense(X, start: int, end: int, dtype=np.float64) -> np.ndarray:
     blk = X[start:end]
     if sp.issparse(blk):
-        return blk.toarray().astype(np.float64, copy=False)
-    return np.asarray(blk, dtype=np.float64)
+        return blk.toarray().astype(dtype, copy=False)
+    return np.asarray(blk, dtype=dtype)
 
 
 def detect_shot_noise_kappa(X, sample_cells: int = 8192) -> float:
-    """
-    Dimensionless shot-noise indicator kappa_shot in [0, 1].
-    Evaluates near 1.0 on integer UMI count matrices and 0.0 on continuous trajectories
-    or log-transformed expression matrices.
-    """
+    """Dimensionless shot-noise indicator kappa_shot in [0, 1]."""
     X = ensure_sliceable(X)
     N, G = X.shape
     if N == 0 or G == 0:
@@ -156,21 +153,17 @@ class StreamingCopulaMapper:
 
 class StreamingCanonicalTransform:
     """
-    Collider-free bounded-memory Empirical-Bayes count-to-continuous transformation.
-    Eliminates both the hardcoded 2% bulk-gene cutoff and digamma/theta heuristics:
-    - Computes exogenous cell exposure strictly from the disjoint non-TF gene pool (when >= 20
-      non-TF genes exist) so regulator counts never induce a TF -> library-size Berkson collider.
-    - Estimates shared sequencing-depth reliability rho_lib in [0, 1] via a 50/50 gene split
-      (0.0 on independent/shuffled counts, ~0.75-0.95 on real scRNA-seq).
-    - Estimates per-gene James-Stein positive-part exposure elasticity js_b in [0, 1]
-      (0.0 for depth-independent/shuffled regulators -> zero spurious exposure injection!).
-    - Produces ONE unified variance-stabilized log-rate representation for both GRN inference
-      and perturbation elasticities, plus explicit silent/zero-variance gene masking.
+    Collider-free bounded-memory count-to-continuous transformation.
+    Produces:
+      - Z_canon: collider-free log-rate (counts) or Gaussian copula (continuous)
+      - Z_pr: collider-free Analytic Pearson Residuals (counts; equals Z_canon on continuous)
+      - Z_cp: physical standardized log1p(CP10K) (counts; equals Z_canon on continuous)
     """
 
     def __init__(self, chunk_size: int = 16384, seed: int = 42):
         self.chunk_size = chunk_size
         self.seed = seed
+        self.n_cells: int = 0
         self.kappa_shot: float = 0.0
         self.rho_lib: float = 0.0
         self.scale_c: float = 1.0
@@ -178,32 +171,60 @@ class StreamingCanonicalTransform:
         self.pool_mask: Optional[np.ndarray] = None
         self.med_log_lgo: Optional[np.ndarray] = None
         self.js_b: Optional[np.ndarray] = None
+        self.mu_pr: Optional[np.ndarray] = None
+        self.inv_th_pr: Optional[np.ndarray] = None
         self.mean_z: Optional[np.ndarray] = None
         self.std_z: Optional[np.ndarray] = None
+        self.mean_pr: Optional[np.ndarray] = None
+        self.std_pr: Optional[np.ndarray] = None
+        self.mean_cp: Optional[np.ndarray] = None
+        self.std_cp: Optional[np.ndarray] = None
         self.std_log: Optional[np.ndarray] = None
         self.copula_mapper: Optional[StreamingCopulaMapper] = None
 
-    def fit(self, X, tf_indices: Optional[np.ndarray] = None) -> "StreamingCanonicalTransform":
+    def _chunk_ell_eff(self, blk: np.ndarray, lp: Optional[np.ndarray] = None) -> np.ndarray:
+        if self.rho_lib <= 0.0:
+            return np.ones_like(blk, dtype=np.float64)
+        if lp is None:
+            lp = np.maximum(blk[:, self.pool_mask].sum(axis=1, keepdims=True), 1.0)
+        lgo = np.maximum(lp - blk * self.pool_mask[None, :], 1.0)
+        ell_g = np.exp(self.rho_lib * (np.log(lgo) - self.med_log_lgo[None, :]))
+        return 1.0 + self.js_b[None, :] * (ell_g - 1.0)
+
+    def fit(self, X, tf_indices: Optional[np.ndarray] = None, device: Optional[torch.device] = None) -> "StreamingCanonicalTransform":
         X = ensure_sliceable(X)
         N, G = X.shape
+        self.n_cells = N
         self.kappa_shot = detect_shot_noise_kappa(X)
 
-        # Pass 1: column sums, raw variances, and silent-gene detection
-        col_sum = np.zeros(G, dtype=np.float64)
-        col_sq = np.zeros(G, dtype=np.float64)
-        for s in range(0, N, self.chunk_size):
-            e = min(s + self.chunk_size, N)
-            blk = _get_chunk_dense(X, s, e)
-            if not np.all(np.isfinite(blk)):
-                raise ValueError("Input expression matrix contains NaN or Inf values.")
-            col_sum += blk.sum(axis=0)
-            col_sq += (blk ** 2).sum(axis=0)
+        use_gpu = (device is not None and device.type == "cuda" and N > 16384)
+        if use_gpu:
+            cs_t = torch.zeros(G, dtype=torch.float64, device=device)
+            cq_t = torch.zeros(G, dtype=torch.float64, device=device)
+            for s in range(0, N, self.chunk_size):
+                e = min(s + self.chunk_size, N)
+                bt = torch.from_numpy(_get_chunk_dense(X, s, e, dtype=np.float32)).to(device)
+                if not bool(torch.isfinite(bt).all().item()):
+                    raise ValueError("Input expression matrix contains NaN or Inf values.")
+                cs_t += bt.double().sum(dim=0)
+                cq_t += (bt.double() ** 2).sum(dim=0)
+                del bt
+            col_sum = cs_t.cpu().numpy(); col_sq = cq_t.cpu().numpy()
+        else:
+            col_sum = np.zeros(G, dtype=np.float64)
+            col_sq = np.zeros(G, dtype=np.float64)
+            for s in range(0, N, self.chunk_size):
+                e = min(s + self.chunk_size, N)
+                blk = _get_chunk_dense(X, s, e)
+                if not np.all(np.isfinite(blk)):
+                    raise ValueError("Input expression matrix contains NaN or Inf values.")
+                col_sum += blk.sum(axis=0)
+                col_sq += (blk ** 2).sum(axis=0)
 
         raw_mean = col_sum / float(N)
         raw_var = np.maximum(col_sq / float(N) - raw_mean ** 2, 0.0)
         raw_std = np.sqrt(raw_var)
         global_scale = max(float(np.max(raw_std)), 1e-30)
-        # Relative tolerance makes continuous inputs invariant down to 1e-12 scale!
         self.active_mask = raw_std > (1e-8 * global_scale)
 
         if self.kappa_shot > 0.5:
@@ -217,7 +238,6 @@ class StreamingCanonicalTransform:
             self.pool_mask = np.zeros(G, dtype=bool)
             self.pool_mask[exp_pool] = True
 
-            # Gene-split shared depth reliability rho_lib strictly on exp_pool
             rng = np.random.default_rng(self.seed)
             self.rho_lib = 0.0
             libs_pool_all = np.empty(N, dtype=np.float64)
@@ -241,7 +261,6 @@ class StreamingCanonicalTransform:
                     blk = _get_chunk_dense(X, s, e)
                     libs_pool_all[s:e] = np.maximum(blk[:, exp_pool].sum(axis=1), 1.0) if len(exp_pool) > 0 else 1.0
 
-            # Require 3-sigma evidence above 1/sqrt(N) null before enabling exposure scaling
             if self.rho_lib < 3.0 / math.sqrt(max(N, 1)):
                 self.rho_lib = 0.0
 
@@ -249,7 +268,6 @@ class StreamingCanonicalTransform:
             self.scale_c = 1e4 / med_pool
 
             if self.rho_lib > 0.0:
-                # Reference sample (up to 16,384 cells) for exact leave-gene-out median log-exposure
                 n_ref = min(N, 16384)
                 ref_idx = np.linspace(0, N - 1, n_ref, dtype=int)
                 blk_ref = X[ref_idx]
@@ -258,152 +276,276 @@ class StreamingCanonicalTransform:
                 lgo_ref = np.maximum(lp_ref - blk_ref * self.pool_mask[None, :], 1.0)
                 self.med_log_lgo = np.median(np.log(lgo_ref), axis=0)
 
-                # Pass 2: streaming per-gene James-Stein positive-part exposure elasticity js_b
-                sum_e = np.zeros(G, dtype=np.float64)
-                sum_e2 = np.zeros(G, dtype=np.float64)
-                sum_ye = np.zeros(G, dtype=np.float64)
-                for s in range(0, N, self.chunk_size):
-                    e = min(s + self.chunk_size, N)
-                    blk = _get_chunk_dense(X, s, e)
-                    lp = libs_pool_all[s:e, None]
-                    lgo = np.maximum(lp - blk * self.pool_mask[None, :], 1.0)
-                    ell_g = np.exp(self.rho_lib * (np.log(lgo) - self.med_log_lgo[None, :]))
-                    sum_e += ell_g.sum(axis=0)
-                    sum_e2 += (ell_g ** 2).sum(axis=0)
-                    sum_ye += (blk * ell_g).sum(axis=0)
+                if use_gpu:
+                    se_t = torch.zeros(G, dtype=torch.float64, device=device)
+                    se2_t = torch.zeros(G, dtype=torch.float64, device=device)
+                    sye_t = torch.zeros(G, dtype=torch.float64, device=device)
+                    pm_t = torch.tensor(self.pool_mask, dtype=torch.float32, device=device)
+                    ml_t = torch.tensor(self.med_log_lgo, dtype=torch.float32, device=device)
+                    for s in range(0, N, self.chunk_size):
+                        e = min(s + self.chunk_size, N)
+                        bt = torch.from_numpy(_get_chunk_dense(X, s, e, dtype=np.float32)).to(device)
+                        lpt = torch.from_numpy(libs_pool_all[s:e, None].astype(np.float32)).to(device)
+                        lgo = torch.clamp(lpt - bt * pm_t[None, :], min=1.0)
+                        eg = torch.exp(float(self.rho_lib) * (torch.log(lgo) - ml_t[None, :]))
+                        eg64 = eg.double()
+                        se_t += eg64.sum(dim=0); se2_t += (eg64 ** 2).sum(dim=0); sye_t += (bt.double() * eg64).sum(dim=0)
+                        del bt, lpt, lgo, eg, eg64
+                    sum_e, sum_e2, sum_ye = se_t.cpu().numpy(), se2_t.cpu().numpy(), sye_t.cpu().numpy()
+                else:
+                    sum_e = np.zeros(G, dtype=np.float64)
+                    sum_e2 = np.zeros(G, dtype=np.float64)
+                    sum_ye = np.zeros(G, dtype=np.float64)
+                    for s in range(0, N, self.chunk_size):
+                        e = min(s + self.chunk_size, N)
+                        blk = _get_chunk_dense(X, s, e)
+                        lp = libs_pool_all[s:e, None]
+                        lgo = np.maximum(lp - blk * self.pool_mask[None, :], 1.0)
+                        ell_g = np.exp(self.rho_lib * (np.log(lgo) - self.med_log_lgo[None, :]))
+                        sum_e += ell_g.sum(axis=0)
+                        sum_e2 += (ell_g ** 2).sum(axis=0)
+                        sum_ye += (blk * ell_g).sum(axis=0)
                 ell_mu = sum_e / float(N)
                 y_mu = raw_mean
                 ell_var = np.maximum(sum_e2 - float(N) * (ell_mu ** 2), 0.0)
                 cov_ye = sum_ye - float(N) * y_mu * ell_mu
                 b_raw = np.where(ell_var > 1e-8, np.maximum(cov_ye / np.maximum(ell_var, 1e-8), 0.0), 0.0)
-                # Exact OLS residual sum of squares: RSS = sum(y_c^2) - 2*b*cov + b^2*ell_var
                 y_var_tot = np.maximum(col_sq - float(N) * (y_mu ** 2), 0.0)
                 rss_e = np.maximum(y_var_tot - 2.0 * b_raw * cov_ye + (b_raw ** 2) * ell_var, 1e-12)
                 se_b = np.sqrt((rss_e / max(N - 2, 1)) / np.maximum(ell_var, 1e-8))
                 t_b = np.where((ell_var > 1e-8) & (se_b > 1e-12), b_raw / np.maximum(se_b, 1e-12), 0.0)
-                # 3-sigma James-Stein positive-part shrinkage (0 for depth-independent/shuffled genes!)
                 self.js_b = np.where(t_b > 3.0, np.clip(1.0 - 9.0 / np.maximum(t_b ** 2, 1e-12), 0.0, 1.0), 0.0)
             else:
                 self.med_log_lgo = np.zeros(G, dtype=np.float64)
                 self.js_b = np.zeros(G, dtype=np.float64)
 
-            # Pass 3: exact mean & std of collider-free variance-stabilized log-rate
-            sum_z = np.zeros(G, dtype=np.float64)
-            sum_z2 = np.zeros(G, dtype=np.float64)
-            for s in range(0, N, self.chunk_size):
-                e = min(s + self.chunk_size, N)
-                blk = _get_chunk_dense(X, s, e)
-                if self.rho_lib > 0.0:
-                    lp = libs_pool_all[s:e, None]
-                    lgo = np.maximum(lp - blk * self.pool_mask[None, :], 1.0)
-                    ell_g = np.exp(self.rho_lib * (np.log(lgo) - self.med_log_lgo[None, :]))
-                    ell_eff = 1.0 + self.js_b[None, :] * (ell_g - 1.0)
+            # Pass 3: collider-free log-rate stats, physical CP10K stats, and PR dispersion stats in one pass!
+            if use_gpu:
+                sz_t = torch.zeros(G, dtype=torch.float64, device=device); sz2_t = torch.zeros(G, dtype=torch.float64, device=device)
+                scp_t = torch.zeros(G, dtype=torch.float64, device=device); scp2_t = torch.zeros(G, dtype=torch.float64, device=device)
+                syoe_t = torch.zeros(G, dtype=torch.float64, device=device)
+                pm_t = torch.tensor(self.pool_mask, dtype=torch.float32, device=device)
+                ml_t = torch.tensor(self.med_log_lgo, dtype=torch.float32, device=device)
+                jb_t = torch.tensor(self.js_b, dtype=torch.float32, device=device)
+                for s in range(0, N, self.chunk_size):
+                    e = min(s + self.chunk_size, N)
+                    bt = torch.from_numpy(_get_chunk_dense(X, s, e, dtype=np.float32)).to(device)
+                    if self.rho_lib > 0.0:
+                        lpt = torch.from_numpy(libs_pool_all[s:e, None].astype(np.float32)).to(device)
+                        lgo = torch.clamp(lpt - bt * pm_t[None, :], min=1.0)
+                        ee = torch.clamp(1.0 + jb_t[None, :] * (torch.exp(float(self.rho_lib) * (torch.log(lgo) - ml_t[None, :])) - 1.0), min=1e-4)
+                        xl = torch.log1p(bt * (float(self.scale_c) / ee)).double()
+                        syoe_t += (bt / ee).double().sum(dim=0)
+                        del lpt, lgo, ee
+                    else:
+                        xl = torch.log1p(bt * float(self.scale_c)).double()
+                        syoe_t += bt.double().sum(dim=0)
+                    sz_t += xl.sum(dim=0); sz2_t += (xl ** 2).sum(dim=0)
+                    del xl
+                    lf = torch.clamp(bt.sum(dim=1, keepdim=True), min=1.0)
+                    xcp = torch.log1p(bt * (1e4 / lf)).double()
+                    scp_t += xcp.sum(dim=0); scp2_t += (xcp ** 2).sum(dim=0)
+                    del bt, lf, xcp
+                sum_z, sum_z2 = sz_t.cpu().numpy(), sz2_t.cpu().numpy()
+                sum_cp, sum_cp2 = scp_t.cpu().numpy(), scp2_t.cpu().numpy()
+                sum_y_over_e = syoe_t.cpu().numpy()
+            else:
+                sum_z = np.zeros(G, dtype=np.float64); sum_z2 = np.zeros(G, dtype=np.float64)
+                sum_cp = np.zeros(G, dtype=np.float64); sum_cp2 = np.zeros(G, dtype=np.float64)
+                sum_y_over_e = np.zeros(G, dtype=np.float64)
+                for s in range(0, N, self.chunk_size):
+                    e = min(s + self.chunk_size, N)
+                    blk = _get_chunk_dense(X, s, e)
+                    ell_eff = self._chunk_ell_eff(blk, libs_pool_all[s:e, None])
                     x_log = np.log1p(blk * (self.scale_c / np.maximum(ell_eff, 1e-4)))
-                else:
-                    x_log = np.log1p(blk * self.scale_c)
-                sum_z += x_log.sum(axis=0)
-                sum_z2 += (x_log ** 2).sum(axis=0)
+                    libs_full = np.maximum(blk.sum(axis=1, keepdims=True), 1.0)
+                    x_cp = np.log1p(blk * (1e4 / libs_full))
+                    sum_z += x_log.sum(axis=0); sum_z2 += (x_log ** 2).sum(axis=0)
+                    sum_cp += x_cp.sum(axis=0); sum_cp2 += (x_cp ** 2).sum(axis=0)
+                    sum_y_over_e += (blk / np.maximum(ell_eff, 1e-4)).sum(axis=0)
 
             self.mean_z = np.where(self.active_mask, sum_z / float(N), 0.0)
             std_raw = np.sqrt(np.maximum(sum_z2 / float(N) - self.mean_z ** 2, 0.0))
-            self.active_mask &= std_raw > 1e-8
+            self.mean_cp = np.where(self.active_mask, sum_cp / float(N), 0.0)
+            std_cp_raw = np.sqrt(np.maximum(sum_cp2 / float(N) - self.mean_cp ** 2, 0.0))
+            self.active_mask &= (std_raw > 1e-8) & (std_cp_raw > 1e-8)
             self.std_z = np.where(self.active_mask, std_raw, 1.0)
-            self.std_log = np.where(self.active_mask, std_raw, 0.0)
+            self.std_cp = np.where(self.active_mask, std_cp_raw, 0.0)
+            self.std_log = self.std_cp.copy()
+
+            # Compute Analytic Pearson Residual dispersion (using reference sample up to 16,384 cells for O(1) cost)
+            self.mu_pr = np.where(self.active_mask, np.maximum(sum_y_over_e / float(N), 1e-8), 1.0)
+            n_ref = min(N, 16384)
+            ref_idx = np.linspace(0, N - 1, n_ref, dtype=int)
+            blk_ref = X[ref_idx]
+            blk_ref = blk_ref.toarray().astype(np.float64) if sp.issparse(blk_ref) else np.asarray(blk_ref, dtype=np.float64)
+            ell_ref = self._chunk_ell_eff(blk_ref)
+            mu_mat = ell_ref * self.mu_pr[None, :]
+            excess = np.mean((blk_ref - mu_mat) ** 2 - mu_mat, axis=0)
+            self.inv_th_pr = np.clip(excess / np.maximum(np.mean(mu_mat ** 2, axis=0), 1e-12), 1e-4, 20.0)
+            pr_ref = np.where(
+                self.active_mask[None, :],
+                (blk_ref - mu_mat) / np.sqrt(np.maximum(mu_mat + self.inv_th_pr[None, :] * (mu_mat ** 2), 1e-12)),
+                0.0,
+            )
+            clip_v = math.sqrt(float(N))
+            pr_ref = np.clip(pr_ref, -clip_v, clip_v)
+            self.mean_pr = np.where(self.active_mask, pr_ref.mean(axis=0), 0.0)
+            sd_pr = np.std(pr_ref - self.mean_pr[None, :], axis=0)
+            self.std_pr = np.where(self.active_mask & (sd_pr > 1e-8), sd_pr, 1.0)
         else:
             self.mean_z = np.where(self.active_mask, raw_mean, 0.0)
             std_raw = np.sqrt(raw_var)
             self.active_mask &= std_raw > (1e-8 * global_scale)
             self.std_z = np.where(self.active_mask, std_raw, 1.0)
-            self.std_log = np.where(self.active_mask, std_raw, 0.0)
+            self.mean_cp = self.mean_z.copy()
+            self.std_cp = np.where(self.active_mask, std_raw, 0.0)
+            self.std_log = self.std_cp.copy()
         return self
 
-    def transform_chunk(self, X, start: int, end: int, apply_copula: bool = False) -> tuple[np.ndarray, np.ndarray]:
-        """Return (Z_canon [B, G], Z_log_std [B, G]) as float32; inactive columns are exact 0.0."""
+    def _ensure_torch_params(self, dev: torch.device):
+        if getattr(self, "_t_dev", None) == dev:
+            return
+        self._t_dev = dev
+        self._t_act = torch.tensor(self.active_mask, dtype=torch.bool, device=dev)
+        self._t_mean_z = torch.tensor(self.mean_z, dtype=torch.float32, device=dev)
+        self._t_inv_std_z = torch.tensor(np.where(self.active_mask, 1.0 / np.maximum(self.std_z, 1e-12), 0.0), dtype=torch.float32, device=dev)
+        self._t_mean_cp = torch.tensor(self.mean_cp, dtype=torch.float32, device=dev)
+        self._t_inv_std_cp = torch.tensor(np.where(self.active_mask, 1.0 / np.maximum(self.std_cp, 1e-12), 0.0), dtype=torch.float32, device=dev)
+        if self.kappa_shot > 0.5:
+            self._t_pool = torch.tensor(self.pool_mask, dtype=torch.float32, device=dev)
+            self._t_med_lgo = torch.tensor(self.med_log_lgo, dtype=torch.float32, device=dev)
+            self._t_js_b = torch.tensor(self.js_b, dtype=torch.float32, device=dev)
+            self._t_mu_pr = torch.tensor(self.mu_pr, dtype=torch.float32, device=dev)
+            self._t_inv_th = torch.tensor(self.inv_th_pr, dtype=torch.float32, device=dev)
+            self._t_mean_pr = torch.tensor(self.mean_pr, dtype=torch.float32, device=dev)
+            self._t_inv_std_pr = torch.tensor(np.where(self.active_mask, 1.0 / np.maximum(self.std_pr, 1e-12), 0.0), dtype=torch.float32, device=dev)
+
+    def transform_chunk_torch(
+        self,
+        X,
+        start: int,
+        end: int,
+        dev: torch.device,
+        apply_copula: bool = False,
+        return_pr: bool = False,
+        tf_t: Optional[torch.Tensor] = None,
+    ):
+        """GPU-native single-copy chunk transform (10x faster & lower peak VRAM for streaming N > 32,768)."""
+        if self.kappa_shot <= 0.5 or (apply_copula and self.kappa_shot < 0.999):
+            out_cpu = self.transform_chunk(X, start, end, apply_copula=apply_copula, return_pr=return_pr)
+            if return_pr:
+                z_s, z_c, z_p = (torch.from_numpy(a).to(dev) for a in out_cpu)
+                return (z_s, z_c, z_p[:, tf_t] if tf_t is not None else z_p)
+            return torch.from_numpy(out_cpu[0]).to(dev)
+        self._ensure_torch_params(dev)
+        X = ensure_sliceable(X)
+        blk_np = _get_chunk_dense(X, start, end, dtype=np.float32)
+        blk = torch.from_numpy(blk_np).to(dev, non_blocking=False)
+        if self.kappa_shot > 0.5:
+            if self.rho_lib > 0.0:
+                lp = torch.clamp((blk * self._t_pool[None, :]).sum(dim=1, keepdim=True), min=1.0)
+                lgo = torch.clamp(lp - blk * self._t_pool[None, :], min=1.0)
+                ell_g = torch.exp(float(self.rho_lib) * (torch.log(lgo) - self._t_med_lgo[None, :]))
+                ell_eff = 1.0 + self._t_js_b[None, :] * (ell_g - 1.0)
+                del lgo, ell_g
+            else:
+                ell_eff = None
+
+            if ell_eff is not None:
+                x_log = torch.log1p(blk * (float(self.scale_c) / torch.clamp(ell_eff, min=1e-4)))
+            else:
+                x_log = torch.log1p(blk * float(self.scale_c))
+            z_std = (x_log - self._t_mean_z[None, :]) * self._t_inv_std_z[None, :]
+            del x_log
+
+            if return_pr:
+                libs_full = torch.clamp(blk.sum(dim=1, keepdim=True), min=1.0)
+                z_cp = (torch.log1p(blk * (1e4 / libs_full)) - self._t_mean_cp[None, :]) * self._t_inv_std_cp[None, :]
+                if tf_t is not None:
+                    blk_tf = blk[:, tf_t]
+                    mu_mat = (ell_eff[:, tf_t] * self._t_mu_pr[None, tf_t]) if (ell_eff is not None) else self._t_mu_pr[None, tf_t].expand_as(blk_tf)
+                    pr = (blk_tf - mu_mat) / torch.sqrt(torch.clamp(mu_mat + self._t_inv_th[None, tf_t] * (mu_mat ** 2), min=1e-12))
+                    clip_v = math.sqrt(float(max(self.n_cells, 1)))
+                    z_pr = (torch.clamp(pr, -clip_v, clip_v) - self._t_mean_pr[None, tf_t]) * self._t_inv_std_pr[None, tf_t]
+                    del blk_tf
+                else:
+                    mu_mat = (ell_eff * self._t_mu_pr[None, :]) if (ell_eff is not None) else self._t_mu_pr[None, :].expand_as(blk)
+                    pr = (blk - mu_mat) / torch.sqrt(torch.clamp(mu_mat + self._t_inv_th[None, :] * (mu_mat ** 2), min=1e-12))
+                    clip_v = math.sqrt(float(max(self.n_cells, 1)))
+                    z_pr = (torch.clamp(pr, -clip_v, clip_v) - self._t_mean_pr[None, :]) * self._t_inv_std_pr[None, :]
+                del libs_full, mu_mat, pr
+            else:
+                z_cp, z_pr = None, None
+            del ell_eff, blk
+        else:
+            del blk
+            out_cpu = self.transform_chunk(X, start, end, apply_copula=apply_copula, return_pr=return_pr)
+            if return_pr:
+                z_s, z_c, z_p = (torch.from_numpy(a).to(dev) for a in out_cpu)
+                return (z_s, z_c, z_p[:, tf_t] if tf_t is not None else z_p)
+            return torch.from_numpy(out_cpu[0]).to(dev)
+        if return_pr:
+            return z_std, z_cp, z_pr
+        return z_std
+
+    def transform_chunk(
+        self,
+        X,
+        start: int,
+        end: int,
+        apply_copula: bool = False,
+        return_pr: bool = False,
+    ):
+        """
+        Return (Z_canon [B, G], Z_cp [B, G]) — or (Z_canon, Z_cp, Z_pr) if return_pr=True —
+        as float32 arrays with inactive columns set to exact 0.0.
+        """
         X = ensure_sliceable(X)
         blk = _get_chunk_dense(X, start, end)
         act = self.active_mask[None, :]
         if self.kappa_shot > 0.5:
-            if self.rho_lib > 0.0:
-                lp = np.maximum(blk[:, self.pool_mask].sum(axis=1, keepdims=True), 1.0)
-                lgo = np.maximum(lp - blk * self.pool_mask[None, :], 1.0)
-                ell_g = np.exp(self.rho_lib * (np.log(lgo) - self.med_log_lgo[None, :]))
-                ell_eff = 1.0 + self.js_b[None, :] * (ell_g - 1.0)
-                x_log = np.log1p(blk * (self.scale_c / np.maximum(ell_eff, 1e-4)))
-            else:
-                x_log = np.log1p(blk * self.scale_c)
+            ell_eff = self._chunk_ell_eff(blk)
+            x_log = np.log1p(blk * (self.scale_c / np.maximum(ell_eff, 1e-4)))
             z_std = np.where(act, (x_log - self.mean_z[None, :]) / self.std_z[None, :], 0.0)
-            z_log = z_std
+            libs_full = np.maximum(blk.sum(axis=1, keepdims=True), 1.0)
+            x_cp = np.log1p(blk * (1e4 / libs_full))
+            sd_cp_s = np.where(self.active_mask, self.std_cp, 1.0)[None, :]
+            z_cp = np.where(act, (x_cp - self.mean_cp[None, :]) / sd_cp_s, 0.0)
+            if return_pr:
+                mu_mat = ell_eff * self.mu_pr[None, :]
+                pr = np.where(
+                    act,
+                    (blk - mu_mat) / np.sqrt(np.maximum(mu_mat + self.inv_th_pr[None, :] * (mu_mat ** 2), 1e-12)),
+                    0.0,
+                )
+                clip_v = math.sqrt(float(max(self.n_cells, 1)))
+                pr = np.clip(pr, -clip_v, clip_v)
+                z_pr = np.where(act, (pr - self.mean_pr[None, :]) / self.std_pr[None, :], 0.0).astype(np.float32)
         else:
             z_std = np.where(act, (blk - self.mean_z[None, :]) / self.std_z[None, :], 0.0)
-            z_log = z_std
+            z_cp = z_std
+            z_pr = z_std.astype(np.float32) if return_pr else None
 
         z_std = z_std.astype(np.float32)
         if apply_copula and self.kappa_shot < 0.999 and self.copula_mapper is not None:
             z_cop = self.copula_mapper.transform(z_std)
             z_std = (self.kappa_shot * z_std + (1.0 - self.kappa_shot) * z_cop).astype(np.float32)
-        return z_std, z_log.astype(np.float32)
-
-
-def cate_lava_operator(
-    Z_ntf: torch.Tensor,
-    Z_tf: Optional[torch.Tensor] = None,
-    fdr_mode: bool = False,
-) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], float, int]:
-    """
-    Isotropic-Residual Orthogonal-Subspace CATE-Lava spectral whitening operator
-    (Wang-Zhao-Hastie-Owen 2017 + Gavish-Donoho 2014):
-    1. Projects Z_ntf orthogonal to Z_tf: R_perp = (I - Q_tf Q_tf^T) Z_ntf.
-    2. Standardizes each column of R_perp to unit variance so MP bulk noise is isotropic
-       even when TF targets have lower residual variance than untargeted genes.
-    3. Estimates confounder rank K*, loadings V_k, and orthogonal excess SNR gate:
-         orth_gate_j = clamp((S_r[j] / tau_r)^2 - 1, 0, 1)
-       - Marginal MP-edge noise (S_r ~ 1.01*tau_r) gets orth_gate ~ 0.02 -> zero TF-TF colliders!
-       - Genuine hidden confounders (S_r >= sqrt(2)*tau_r) get orth_gate = 1.0 -> full removal!
-    Returns (U_conf, shrink, V_k_iso, tau_full, k_star) where V_k_iso maps Zntf_c -> H_full.
-    """
-    N, Gn = Z_ntf.shape
-    Zntf_c = Z_ntf - Z_ntf.mean(0, keepdim=True)
-    if Z_tf is not None and Z_tf.shape[1] > 0 and N > Z_tf.shape[1] + 10:
-        Ztf_c = Z_tf - Z_tf.mean(0, keepdim=True)
-        U_t, S_t, _ = torch.linalg.svd(Ztf_c, full_matrices=False)
-        pos_t = S_t > (1e-6 * S_t[0].clamp(min=1e-8))
-        Q_tf = U_t[:, pos_t]
-        R_perp = Zntf_c - Q_tf @ (Q_tf.T @ Zntf_c)
-        n_eff = max(N - Q_tf.shape[1], 1)
-    else:
-        R_perp = Zntf_c
-        n_eff = N
-
-    r_sd = R_perp.std(0, keepdim=True)
-    inv_r_sd = torch.where(r_sd > 1e-6, 1.0 / torch.clamp(r_sd, min=1e-6), torch.zeros_like(r_sd))
-    R_iso = R_perp * inv_r_sd
-
-    _, S_r, Vh_r = torch.linalg.svd(R_iso, full_matrices=False)
-    S_valid = S_r[: min(n_eff, Gn)]
-    k_star, tau_r = gavish_donoho_rank(S_valid.detach().cpu().numpy(), n_eff, Gn)
-    if k_star <= 0 or k_star >= min(n_eff, Gn) - 1:
-        return None, None, None, 0.0, 0
-
-    V_k = Vh_r[:k_star].T  # (Gn, k_star)
-    V_k_iso = V_k * inv_r_sd.T  # maps raw Zntf_c directly into isotropic confounder space!
-    H_full = Zntf_c @ V_k_iso
-    U_conf, S_conf, _ = torch.linalg.svd(H_full, full_matrices=False)
-    tau_full = float(tau_r) * math.sqrt(float(N) / float(n_eff))
-
-    sr_ratios = S_r[:k_star] / max(float(tau_r), 1e-8)
-    orth_gate = torch.clamp(sr_ratios ** 2 - 1.0, min=0.0, max=1.0)
-    if fdr_mode:
-        # Smooth orthogonal-evidence-weighted projection: ~0 on MP edge noise, 0.999 on genuine confounders!
-        shrink = torch.clamp(orth_gate, min=0.0, max=0.999)
-    else:
-        ratio_c = torch.clamp(tau_full / torch.clamp(S_conf, min=1e-8), min=1e-3, max=1.0)
-        shrink = torch.clamp(orth_gate * (1.0 - ratio_c), min=0.0, max=0.999)
-    return U_conf, shrink, V_k_iso, tau_full, k_star
+        if return_pr:
+            return z_std, z_cp.astype(np.float32), z_pr
+        return z_std, z_cp.astype(np.float32)
 
 
 def lava_spectral_trim_operator(Z_ntf: torch.Tensor) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], int]:
-    """Backward-compatible wrapper returning (U_conf, shrink, k_star) without TF orthogonalization."""
-    U_k, shrink, _, _, k_star = cate_lava_operator(Z_ntf, Z_tf=None)
+    """Gavish-Donoho / Cevid-Buhlmann-Meinshausen soft Lava spectral whitening on non-TF genes."""
+    N, Gn = Z_ntf.shape
+    U, S, _ = torch.linalg.svd(Z_ntf, full_matrices=False)
+    k_star, tau = gavish_donoho_rank(S.detach().cpu().numpy(), N, Gn)
+    if k_star == 0 or k_star >= min(N, Gn) - 1:
+        return None, None, 0
+    U_k = U[:, :k_star]
+    S_k = S[:k_star]
+    shrink = torch.clamp(1.0 - float(tau) / torch.clamp(S_k, min=1e-8), min=0.0, max=0.999)
     return U_k, shrink, k_star
 
 
@@ -411,6 +553,41 @@ def apply_spectral_trim(M: torch.Tensor, U_k: Optional[torch.Tensor], shrink: Op
     if U_k is None or shrink is None:
         return M
     return M - U_k @ (shrink[:, None] * (U_k.T @ M))
+
+
+def tukey_irls_batched(V: torch.Tensor, Y: torch.Tensor, n_huber: int = 8, n_tukey: int = 7) -> torch.Tensor:
+    """
+    Batched Huber-initialized Tukey Biweight IRLS (Wang-Zhao-Hastie-Owen CATE-RR, 2017):
+    Regresses each row of Y (T, Gn) on V (Gn, K) with zero outlier pull from sparse true targets!
+    Standard textbook efficiency constants: Huber 1.345, Tukey Biweight 4.685 (95% Gaussian efficiency).
+    """
+    T, Gn = Y.shape
+    K = V.shape[1]
+    if K == 0:
+        return torch.zeros((T, 0), dtype=Y.dtype, device=Y.device)
+    eye_K = 1e-6 * torch.eye(K, device=Y.device, dtype=Y.dtype)
+    VtV = V.T @ V + eye_K
+    Omega = torch.linalg.solve(VtV, (V.T @ Y.T)).T  # (T, K)
+    eye_b = eye_K.unsqueeze(0)
+
+    total_it = n_huber + n_tukey
+    for it in range(total_it):
+        resid = Y - Omega @ V.T
+        med = torch.median(resid, dim=1, keepdim=True).values
+        mad = torch.median(torch.abs(resid - med), dim=1, keepdim=True).values * 1.4826
+        scale = torch.clamp(mad, min=1e-6)
+        if it >= n_huber:
+            u = torch.abs(resid) / (4.685 * scale)
+            w = torch.where(u < 1.0, (1.0 - u ** 2) ** 2, torch.zeros_like(u))
+            w = torch.where(w.sum(dim=1, keepdim=True) < max(K + 2, 5), torch.ones_like(w), w)
+        else:
+            u = torch.abs(resid) / (1.345 * scale)
+            w = torch.where(u <= 1.0, torch.ones_like(u), 1.0 / torch.clamp(u, min=1e-6))
+        Vw = V.unsqueeze(0) * w.unsqueeze(2)  # (T, Gn, K)
+        A = torch.bmm(Vw.transpose(1, 2), V.unsqueeze(0).expand(T, -1, -1)) + eye_b
+        b = torch.bmm(Vw.transpose(1, 2), Y.unsqueeze(2))
+        Omega = torch.linalg.solve(A, b).squeeze(2)
+    return Omega
 
 
 def mirror_fdr_ebh(

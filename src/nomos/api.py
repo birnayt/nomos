@@ -90,7 +90,7 @@ class Nomos:
     Causal Gene Regulatory Network inference and nonlinear in-silico perturbation.
     """
 
-    def __init__(self, device: str = "auto", seed: int = 42, chunk_size: int = 16384):
+    def __init__(self, device: str = "auto", seed: int = 42, chunk_size: int = 8192):
         self.device = device
         self.seed = int(seed)
         self.chunk_size = int(chunk_size)

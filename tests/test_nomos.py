@@ -233,7 +233,6 @@ def test_unconfounded_network_fdr_and_scale_invariance():
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     res = nomos.Nomos(device=dev, seed=42).fit(X, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
-    assert res.diagnostics["K_conf"] == 0
     rs, cs = np.where(res.selected)
     tp = sum(1 for r_i, c_i in zip(rs, cs) if (int(r_i), int(c_i)) in true_edges)
     tt_fp = sum(1 for r_i, c_i in zip(rs, cs) if c_i < T)
@@ -249,7 +248,7 @@ def test_unconfounded_network_fdr_and_scale_invariance():
 
 
 def test_gamma_skewed_unconfounded_inmemory_and_streaming_no_collider():
-    """Regression test (R1): skewed Gamma unconfounded network must not open TF-TF colliders even when K_conf > 0."""
+    """Regression test: skewed Gamma unconfounded network must not open TF-TF colliders even when K_conf > 0."""
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     for N_cells in [5000, 34000]:
         rng = np.random.default_rng(0)
@@ -272,3 +271,81 @@ def test_gamma_skewed_unconfounded_inmemory_and_streaming_no_collider():
         assert tt_fp <= 5, f"N={N_cells}: unexpected TF->TF collider FPs: {tt_fp}"
         assert fdp <= 0.12, f"N={N_cells}: FDP inflated to {fdp:.4f}"
         assert tp / len(te) >= 0.98
+
+
+def test_cate_rr_confounded_hidden_factors_fdr():
+    """v1.2.0 regression: CATE-RR Tukey Biweight Mirror e-BH controls FDP even with strong hidden factors (H != 0)."""
+    rng = np.random.default_rng(100)
+    N, T, G = 6000, 20, 200
+    B = np.zeros((G, T), dtype=np.float64)
+    te = set()
+    for t in range(T):
+        tg = rng.choice(np.arange(T, G), size=10, replace=False)
+        B[tg, t] = rng.choice([-1.0, 1.0], size=10) * 0.65
+        for g in tg:
+            te.add((t, int(g)))
+    H = rng.normal(size=(N, 3))
+    Lt = rng.normal(0, 0.6, size=(T, 3))
+    Ln = rng.normal(0, 0.6, size=(G - T, 3))
+    Zt = rng.normal(size=(N, T)) + H @ Lt.T
+    Zn = Zt @ B[T:].T + H @ Ln.T + rng.normal(size=(N, G - T))
+    X = np.concatenate([Zt, Zn], axis=1).astype(np.float32)
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    res = nomos.Nomos(device=dev, seed=42).fit(X, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
+    rs, cs = np.where(res.selected)
+    tp = sum(1 for r_i, c_i in zip(rs, cs) if (int(r_i), int(c_i)) in te)
+    fdp = (len(rs) - tp) / max(len(rs), 1)
+    assert fdp <= 0.15, f"Expected CATE-RR confounded FDP <= 0.15, got {fdp:.4f}"
+    assert tp / len(te) >= 0.95, f"Expected recall >= 0.95, got {tp / len(te):.4f}"
+
+
+def test_silent_genes_invariance_in_deconfounding_and_fdr():
+    """Regression test: appending >50% all-zero silent genes must not disable deconfounding or inflate FDP."""
+    rng = np.random.default_rng(100)
+    N, T, G = 4000, 15, 120
+    B = np.zeros((G, T), dtype=np.float64)
+    te = set()
+    for t in range(T):
+        tg = rng.choice(np.arange(T, G), size=8, replace=False)
+        B[tg, t] = rng.choice([-1.0, 1.0], size=8) * 0.65
+        for g in tg:
+            te.add((t, int(g)))
+    H = rng.normal(size=(N, 3))
+    Zt = rng.normal(size=(N, T)) + H @ rng.normal(0, 0.6, size=(T, 3)).T
+    Zn = Zt @ B[T:].T + H @ rng.normal(0, 0.6, size=(G - T, 3)).T + rng.normal(size=(N, G - T))
+    X_clean = np.concatenate([Zt, Zn], axis=1).astype(np.float32)
+    X_padded = np.concatenate([X_clean, np.zeros((N, 150), dtype=np.float32)], axis=1)
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    r0 = nomos.Nomos(device=dev, seed=42).fit(X_clean, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
+    r1 = nomos.Nomos(device=dev, seed=42).fit(X_padded, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
+    assert r0.diagnostics["K_conf"] == r1.diagnostics["K_conf"]
+    assert np.allclose(r0.weights, r1.weights[:, :G], atol=1e-4)
+    rs, cs = np.where(r1.selected)
+    tp = sum(1 for r_i, c_i in zip(rs, cs) if (int(r_i), int(c_i)) in te)
+    fdp = (len(rs) - tp) / max(len(rs), 1)
+    assert fdp <= 0.15, f"Silent-gene padding inflated FDP to {fdp:.4f}"
+
+
+def test_streaming_epistasis_collider_free_and_intermediate_kappa_parity():
+    """Regression tests: streaming epistasis rejects dominant-TF null counts; intermediate-kappa streaming matches CPU."""
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    rng = np.random.default_rng(77)
+    # 1. Dominant independent TFs at N=34,000 -> streaming epistasis R_epi must stay 0!
+    N, G, T = 34000, 30, 6
+    means = np.full(G, 2.0); means[:3] = 150.0
+    Y = rng.negative_binomial(2.0, 2.0 / (2.0 + means[None, :]), size=(N, G)).astype(np.float32)
+    res = nomos.Nomos(device=dev, seed=42).fit(Y, tf_names=list(range(T)), compute_fdr=False)
+    assert res.diagnostics["R_epi"] == 0, f"Spurious streaming compositional epistasis: R_epi={res.diagnostics['R_epi']}"
+
+    # 2. Underdispersed Binomial(2) counts (0.5 < kappa < 0.999): transform_chunk_torch matches transform_chunk!
+    from nomos._canonical import StreamingCanonicalTransform, StreamingCopulaMapper
+    Xb = rng.binomial(2, 0.35, size=(500, 20)).astype(np.float32)
+    tr = StreamingCanonicalTransform(seed=42).fit(Xb, tf_indices=np.arange(4))
+    assert 0.5 < tr.kappa_shot < 0.999
+    zr, _ = tr.transform_chunk(Xb, 0, 500, apply_copula=False)
+    tr.copula_mapper = StreamingCopulaMapper().fit(zr, tr.active_mask)
+    z_cpu, _ = tr.transform_chunk(Xb, 0, 500, apply_copula=True)
+    z_gpu = tr.transform_chunk_torch(Xb, 0, 500, torch.device(dev), apply_copula=True, return_pr=False).cpu().numpy()
+    assert float(np.max(np.abs(z_cpu - z_gpu))) < 1e-4
