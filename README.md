@@ -4,7 +4,7 @@
 
 `nomos` is a GPU- and CPU-native Python library for reconstructing directed transcription factor (TF) $\to$ target regulatory networks from single-cell transcriptomics. Rather than relying on correlational tree regressions (`GRNBoost2` / `GENIE3`) or un-deconfounded cluster-wise linear regressions (`CellOracle`), `nomos` unifies Empirical-Bayes count modeling, Marchenko–Pastur spectral deconfounding, multi-scale cell-state Jacobians with James–Stein Sparse Bayesian Learning, cyclic non-Gaussian directionality, split-sample Mirror e-BH uncertainty, and cross-validated combinatorial perturbation rollouts in one self-calibrating pipeline.
 
-![Benchmark Overview](https://raw.githubusercontent.com/openevidence/nomos/main/figures/fig1_nomos_benchmark_plate.png)
+![Benchmark Overview](figures/fig1_nomos_benchmark_plate.png)
 
 ---
 
@@ -88,7 +88,7 @@ The nine held-out benchmarks (`dyn-BFC`, `mCAD` at 0/50/70% dropout, `hHep`, `mH
 
 ## Million-Cell Scaling & Empirical Mirror e-BH Audit
 
-![Scaling and Calibration](https://raw.githubusercontent.com/openevidence/nomos/main/figures/fig2_nomos_scaling_calibration.png)
+![Scaling and Calibration](figures/fig2_nomos_scaling_calibration.png)
 
 Warmed wall-clock runtimes on a **consistent structured rank-6 sparse CSR count generator** ($G = 2{,}000$ genes, $T = 150$ TFs, $K_{\text{conf}} = 27$ active at every scale, including Mirror e-BH FDR):
 
