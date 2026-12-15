@@ -1,0 +1,371 @@
+"""Build the nomos benchmark plates from the verified benchmark result files.
+
+Every plotted number is read from the JSON result files; nothing is typed in by hand.
+Usage: python make_figures.py [results_dir] [out_dir]
+(results_dir defaults to $NOMOS_RESULTS_DIR, then ./results)
+"""
+import json, os, sys
+import numpy as np
+import matplotlib as mpl
+mpl.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patheffects as pe
+from matplotlib.lines import Line2D
+
+RES = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("NOMOS_RESULTS_DIR", "./results")
+OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(os.path.abspath(__file__))
+
+TEAL, NAVY, GREY, GLIGHT = "#0B7A80", "#27408B", "#8A93A0", "#C9CED6"
+INK, MUTED, AMBER, AMBER_BG, CORAL = "#1E1E1E", "#5B6370", "#B36A00", "#FFF3DC", "#C8453A"
+HALO = [pe.withStroke(linewidth=2.5, foreground="white")]
+mpl.rcParams.update({
+    "font.family": "DejaVu Sans", "font.size": 11, "axes.labelsize": 11.5,
+    "xtick.labelsize": 10.5, "ytick.labelsize": 11.5, "axes.linewidth": 0.9,
+    "axes.edgecolor": "#2A2A2A", "axes.spines.top": False, "axes.spines.right": False,
+    "xtick.direction": "out", "ytick.direction": "out", "xtick.major.size": 3.5,
+    "ytick.major.size": 0, "legend.frameon": False, "savefig.facecolor": "white",
+    "pdf.fonttype": 42, "svg.fonttype": "none"})
+
+def load(name):
+    with open(os.path.join(RES, name)) as f:
+        return json.load(f)
+
+inc = load("incumbents_dev.json")
+nom = load("nomos_v1_final_dev.json")["dev"]
+blind = load("blind_heldout_results.json")
+sf = load("scaling_and_fdr.json")
+dev = dict(nom); dev.update(inc)
+
+OBS, PT = "nomos (obs-only)", "nomos (+pt)"
+ORDER = [OBS, PT, "GRNBoost2", "PIDC", "CellOracleRidge", "Lasso", "PartialCorr", "Pearson",
+         "SINCERITIES", "SCODE"]
+NAME = {OBS: "nomos", PT: "nomos + pseudotime", "GRNBoost2": "GRNBoost2", "PIDC": "PIDC",
+        "CellOracleRidge": "CellOracle ridge", "Lasso": "Lasso", "PartialCorr": "Partial correlation",
+        "Pearson": "Pearson", "SINCERITIES": "SINCERITIES", "SCODE": "SCODE"}
+COL = {m: GREY for m in ORDER}; COL[OBS] = TEAL; COL[PT] = NAVY
+TASKS = list(inc["Pearson"])
+CAT = {t: inc["Pearson"][t]["category"] for t in TASKS}
+
+def panel_title(fig, x_in, y_in, letter, title, size=13.5):
+    W, H = fig.get_size_inches()
+    fig.text(x_in / W, y_in / H, letter, fontsize=18, fontweight="bold", color="#111111", va="baseline")
+    fig.text((x_in + 0.32) / W, y_in / H, title, fontsize=size, color=INK, va="baseline")
+
+def axes_in(fig, x, y, w, h, **kw):
+    W, H = fig.get_size_inches()
+    return fig.add_axes([x / W, y / H, w / W, h / H], **kw)
+
+def method_rows(ax, methods, show=True):
+    ax.set_ylim(len(methods) - 0.4, -0.6)
+    ax.set_yticks(range(len(methods)))
+    if show:
+        ax.set_yticklabels([NAME[m] for m in methods])
+        for lab, m in zip(ax.get_yticklabels(), methods):
+            if m in (OBS, PT):
+                lab.set_color(COL[m]); lab.set_fontweight("bold")
+    else:
+        ax.tick_params(labelleft=False)
+    ax.spines["left"].set_visible(False)
+
+def stack_offsets(vals, step):
+    """Vertical offsets so that marks with the same value sit side by side, not on top."""
+    keys = np.round(np.asarray(vals, float), 3)
+    off = np.zeros(len(vals))
+    for k in np.unique(keys):
+        idx = np.where(keys == k)[0]
+        off[idx] = (np.arange(len(idx)) - (len(idx) - 1) / 2.0) * step
+    return off
+
+def strip_rows(ax, rows, xlim, ref=None, label_above=True, step=0.13, fmt="{:.2f}", ms=8.5, valcol=None):
+    """rows: list of (label, {method: value}). Grey = comparison methods, colour = nomos."""
+    for i, (lab, vals) in enumerate(rows):
+        ax.plot([xlim[0], valcol[0] if valcol else xlim[1]], [i, i], color="#E6E8EC", lw=0.9, zorder=1)
+        if valcol:
+            ax.text(valcol[1], i, fmt.format(vals[OBS]), fontsize=10.5, color=TEAL, fontweight="bold", ha="right", va="center")
+        others = [(m, v) for m, v in vals.items() if m not in (OBS, PT) and v is not None]
+        xs = [v for _, v in others]
+        offs = stack_offsets(xs, step)
+        ax.plot(xs, i + offs, "o", ms=ms - 2.5, mfc="white", mec=GREY, mew=1.3, zorder=3, clip_on=False)
+        if vals.get(PT) is not None:
+            ax.plot(vals[PT], i, "D", ms=ms - 0.5, color=NAVY, mec="white", mew=0.9, zorder=5, clip_on=False)
+        if vals.get(OBS) is not None:
+            ax.plot(vals[OBS], i, "o", ms=ms + 1.5, color=TEAL, mec="white", mew=0.9, zorder=6, clip_on=False)
+        if label_above:
+            ax.text(xlim[0], i - 0.40, lab, fontsize=10.8, color=INK, va="bottom", ha="left")
+    if ref is not None:
+        if label_above:   # short segments so the line never runs through a row label
+            for i in range(len(rows)):
+                ax.plot([ref, ref], [i - 0.22, i + 0.26], color="#555555", lw=0.9, ls=(0, (3, 2)), zorder=2)
+        else:
+            ax.plot([ref, ref], [-0.38, len(rows) - 0.5], color="#555555", lw=0.9, ls=(0, (4, 3)), zorder=2)
+    ax.set_xlim(xlim[0], valcol[1] if valcol else xlim[1]); ax.set_ylim(len(rows) - 0.5, -0.85)
+    ax.set_yticks([]); ax.spines["left"].set_visible(False)
+
+# ------------------------------------------------------------------ Figure 1
+def figure1():
+    fig = plt.figure(figsize=(16, 10.5))
+
+    # ---- A: mean accuracy per development suite
+    suites = [("stress", "Analytical stress tests"), ("beeline_syn", "Simulated trajectories"),
+              ("beeline_cur", "Curated Boolean models"), ("beeline_real", "Real tissue, ChIP-seq truth"),
+              ("perturbseq", "Real CRISPR screens")]
+    panel_title(fig, 0.25, 10.1, "A", "Top mean early precision in three of five development suites")
+    x0, w, gap = 2.15, 2.42, 0.28
+    for j, (cat, title) in enumerate(suites):
+        ax = axes_in(fig, x0 + j * (w + gap), 7.6, w, 1.95)
+        ts = [t for t in TASKS if CAT[t] == cat]
+        vals = {}
+        for m in ORDER:
+            if all(t in dev[m] for t in ts):
+                vals[m] = (np.mean([dev[m][t]["epr"] for t in ts]), np.mean([dev[m][t]["auprc_ratio"] for t in ts]))
+        hi = max(max(v) for v in vals.values())
+        lo = min(min(min(v) for v in vals.values()), 1.0)
+        span = hi - lo
+        xl = (lo - 0.06 * span, hi + 0.30 * span)
+        best = max(vals, key=lambda m: vals[m][0])
+        for i, m in enumerate(ORDER):
+            if m not in vals:
+                ax.text(1.0 + 0.03 * span, i, "not run", fontsize=9.5, color="#7A828E", style="italic", va="center")
+                continue
+            e, a = vals[m]
+            ax.plot([1.0, e], [i, i], color=COL[m], lw=2.2 if m in (OBS, PT) else 1.6, zorder=2,
+                    solid_capstyle="butt", alpha=1 if m in (OBS, PT) else 0.75)
+            ax.plot(a, i, "D", ms=6.5, mfc="white", mec=COL[m], mew=1.4, zorder=3)
+            ax.plot(e, i, "o", ms=9.5 if m in (OBS, PT) else 8, color=COL[m], mec="white", mew=0.8, zorder=4)
+            ax.text(xl[1], i, f"{e:.2f}", fontsize=10, va="center", ha="right",
+                    color=COL[m] if m in (OBS, PT) else MUTED,
+                    fontweight="bold" if m == best else "normal")
+        ax.axvline(1.0, color="#555555", lw=0.9, ls=(0, (4, 3)), zorder=1)
+        ax.set_xlim(*xl)
+        method_rows(ax, ORDER, show=(j == 0))
+        ax.xaxis.set_major_locator(mpl.ticker.MaxNLocator(4, steps=[1, 2, 2.5, 5, 10]))
+        ax.set_title(f"{title}", fontsize=11.8, color=INK, loc="left", pad=19)
+        ax.text(0, 1.02, f"{len(ts)} datasets", transform=ax.transAxes, fontsize=10, color=MUTED, va="bottom")
+        if j == 2:
+            ax.set_xlabel("Mean fold over a random predictor (dashed line = 1, random)")
+    W, H = fig.get_size_inches()
+    fig.legend(handles=[Line2D([], [], marker="o", ls="", ms=9, color=GREY, label="early precision ratio (value at right)"),
+                        Line2D([], [], marker="D", ls="", ms=6.5, mfc="white", mec=GREY, mew=1.4, label="precision-recall area ratio"),
+                        Line2D([], [], ls="", marker="", label="not run: needs cell ordering the suite lacks")],
+               loc="lower right", bbox_to_anchor=(15.75 / W, 10.0 / H), ncol=3, fontsize=10.5,
+               handletextpad=0.3, columnspacing=1.6, borderaxespad=0)
+
+    # ---- B: real perturbation screens
+    panel_title(fig, 0.25, 6.62, "B", "nomos ranks first on all three real CRISPR screens")
+    Bm = [OBS, "GRNBoost2", "PIDC", "CellOracleRidge", "Lasso", "PartialCorr", "Pearson"]
+    sets = [("Norman 2019", "K562 activation screen", {m: dev[m]["norman_2019"] for m in Bm}, False),
+            ("Adamson 2016", "K562 stress knockdown", {m: dev[m]["adamson_2016_upr"] for m in Bm}, False),
+            ("Replogle 2022", "RPE1", {m: blind[m]["blind_replogle_rpe1"] for m in Bm}, True)]
+    bx, bw, bgap = 2.15, 1.98, 0.26
+    for j, (t1, t2, d, is_blind) in enumerate(sets):
+        ax = axes_in(fig, bx + j * (bw + bgap), 4.3, bw, 1.7)
+        if is_blind:
+            ax.set_facecolor(AMBER_BG)
+        hi = max(max(d[m]["epr"], d[m]["auprc_ratio"]) for m in Bm)
+        for i, m in enumerate(Bm):
+            ax.barh(i, d[m]["epr"], height=0.62, color=COL[m] if m == OBS else GLIGHT, zorder=2)
+            ax.plot(d[m]["auprc_ratio"], i, "D", ms=6.5, mfc="white", mec=TEAL if m == OBS else "#59616D", mew=1.4, zorder=4)
+            if m in ("GRNBoost2", "PIDC"):
+                fold = d[OBS]["epr"] / d[m]["epr"]
+                ax.text(max(d[m]["epr"], d[m]["auprc_ratio"]) + 0.05 * hi, i, f"{fold:.1f}\u00d7 lower",
+                        fontsize=10, color=AMBER, va="center", fontweight="bold")
+        ax.text(d[OBS]["epr"] - 0.03 * hi, 0, f"{d[OBS]['epr']:.2f}", color="white", fontsize=10.5,
+                fontweight="bold", va="center", ha="right", zorder=5)
+        ax.axvline(1.0, color="#555555", lw=0.9, ls=(0, (4, 3)), zorder=3)
+        ax.set_xlim(0, hi * 1.12)
+        method_rows(ax, Bm, show=(j == 0))
+        ax.set_title(t1, fontsize=11.8, loc="left", pad=19, color=AMBER if is_blind else INK,
+                     fontweight="bold" if is_blind else "normal")
+        ax.text(0, 1.02, t2 + (" \u00b7 blind held-out" if is_blind else ""), transform=ax.transAxes,
+                fontsize=9.8, color=AMBER if is_blind else MUTED, va="bottom")
+        if j == 1:
+            ax.set_xlabel("Fold over random.  Bar: early precision \u00b7 \u25c7: precision-recall area\n"
+                          "Networks fitted on unperturbed control cells only", labelpad=5)
+
+    # ---- C: blind held-out sets
+    panel_title(fig, 8.95, 6.62, "C", "Held-out sets: first on dyn-BFC and the Replogle screen")
+    rows_def = [("dyn-BFC-2000-1", "Simulated bifurcation (dyn-BFC)"), ("mCAD-2000-1", "Cortical area model (mCAD)"),
+                ("mCAD-2000-1-50", "mCAD, 50% dropout"), ("mCAD-2000-1-70", "mCAD, 70% dropout"),
+                ("blind_real_hHep", "Human hepatocytes (hHep)"), ("blind_real_mHSC-GM", "Mouse blood, myeloid (mHSC-GM)"),
+                ("blind_real_mESC_ChIP", "Mouse ES cells, ChIP-seq truth"),
+                ("blind_real_mESC_LOFGOF", "Mouse ES cells, knockout truth"),
+                ("blind_replogle_rpe1", "Replogle 2022 RPE1 screen")]
+    cx, cw, cgap = 11.75, 1.82, 0.3
+    for j, (key, xlabel) in enumerate([("epr", "Early precision ratio"), ("auprc_ratio", "Precision-recall area ratio")]):
+        ax = axes_in(fig, cx + j * (cw + cgap), 4.3, cw, 1.95)
+        rows = [(lab, {m: blind[m][t][key] if t in blind[m] else None for m in ORDER}) for t, lab in rows_def]
+        allv = [v for _, d in rows for v in d.values() if v is not None]
+        xl = (min(allv) - 0.15, max(allv) + 0.15)
+        strip_rows(ax, rows, xl, ref=1.0, label_above=False, step=0.17, ms=7.5)
+        ax.set_ylim(len(rows) - 0.4, -0.6)
+        ax.set_xlabel(xlabel)
+        ax.xaxis.set_major_locator(mpl.ticker.MultipleLocator(1))
+        if j == 0:
+            ax.set_yticks(range(len(rows))); ax.set_yticklabels([r[0] for r in rows], fontsize=10.8)
+    fig.legend(handles=[Line2D([], [], marker="o", ls="", ms=10, color=TEAL, mec="white", label="nomos"),
+                        Line2D([], [], marker="D", ls="", ms=8, color=NAVY, mec="white", label="nomos + pseudotime"),
+                        Line2D([], [], marker="o", ls="", ms=6.5, mfc="white", mec=GREY, mew=1.3, label="each comparison method"),
+                        Line2D([], [], ls=(0, (4, 3)), color="#555555", lw=0.9, label="random")],
+               loc="lower left", bbox_to_anchor=(9.3 / W, 3.42 / H), ncol=4, fontsize=10.5,
+               handletextpad=0.2, columnspacing=1.4, borderaxespad=0)
+    fig.text(9.27 / W, 6.36 / H, "Held-out sets (re-scored on v1.0.1 after bug fixes; zero held-out tuning)", fontsize=9.6, color=AMBER, va="baseline")
+
+    # ---- D: edge direction
+    panel_title(fig, 0.25, 3.0, "D", "Cell ordering lifts edge-direction accuracy")
+    traj = [t for t in TASKS if CAT[t] in ("beeline_syn", "beeline_cur", "beeline_real")]
+    ax = axes_in(fig, 2.15, 0.85, 2.1, 1.8)
+    dm = {m: np.mean([dev[m][t]["dir_acc"] for t in traj]) for m in ORDER}
+    for i, m in enumerate(ORDER):
+        ax.plot([0.5, dm[m]], [i, i], color=COL[m], lw=2.2 if m in (OBS, PT) else 1.6, alpha=1 if m in (OBS, PT) else 0.75)
+        ax.plot(dm[m], i, "D" if m == PT else "o", ms=8.5 if m in (OBS, PT) else 7, color=COL[m], mec="white", mew=0.8, zorder=4)
+        if m in (OBS, PT, "SINCERITIES"):
+            ax.text(dm[m] + 0.012, i, f"{dm[m]:.2f}", fontsize=10, va="center",
+                    color=COL[m] if m in (OBS, PT) else MUTED, fontweight="bold" if m in (OBS, PT) else "normal")
+    ax.axvline(0.5, color="#555555", lw=0.9, ls=(0, (4, 3)), zorder=1)
+    ax.set_xlim(0.45, 0.69)
+    method_rows(ax, ORDER); ax.tick_params(axis="y", labelsize=10.5)
+    ax.set_xlabel(f"Mean direction accuracy,\n{len(traj)} trajectory datasets")
+
+    ax = axes_in(fig, 4.95, 0.85, 3.3, 1.8)
+    fb = [("stress_neg_feedback", "Negative-feedback loop"), ("dyn-LI-2000-1", "Linear cascade (dyn-LI)"),
+          ("VSC-2000-1", "Spinal cord model (VSC)")]
+    rows = [(lab, {m: dev[m][t]["dir_acc"] if t in dev[m] else None for m in ORDER}) for t, lab in fb]
+    strip_rows(ax, rows, (0.3, 1.04), ref=0.5, step=0.15, valcol=(1.06, 1.2))
+    ax.set_xticks([0.4, 0.6, 0.8, 1.0]); ax.spines["bottom"].set_bounds(0.3, 1.04)
+    ax.set_xlabel("Direction accuracy, three feedback-rich\nnetworks (nomos value at right; 0.5 = coin flip)")
+
+    # ---- E: perturbation prediction
+    panel_title(fig, 8.95, 3.0, "E", "Double-perturbation predictions capture synthetic epistasis")
+    Em = [OBS, "CellOracleRidge", "Lasso", "PartialCorr", "PIDC", "GRNBoost2", "Pearson"]
+    ax = axes_in(fig, 10.6, 0.85, 1.9, 1.8)
+    ev = {m: dev[m]["stress_epistasis_and_or"]["pert"]["epistasis_r"] for m in Em}
+    for i, m in enumerate(Em):
+        ax.barh(i, ev[m], height=0.62, color=TEAL if m == OBS else GLIGHT, zorder=2)
+        ax.text(max(ev[m], 0) + 0.012, i, f"{ev[m]:+.3f}", fontsize=10, va="center",
+                ha="left", color=TEAL if m == OBS else MUTED,
+                fontweight="bold" if m == OBS else "normal")
+    ax.axvline(0, color="#2A2A2A", lw=0.9)
+    ax.set_xlim(-0.08, 0.42)
+    method_rows(ax, Em); ax.tick_params(axis="y", labelsize=10.5)
+    ax.set_xlabel("Non-additive effect, predicted\nvs true, r (synthetic network)")
+
+    ax = axes_in(fig, 13.3, 0.85, 2.45, 1.8)
+    nk = [("single_r", "Single-gene shift"), ("double_r", "Two-gene shift"), ("epistasis_r", "Non-additive part")]
+    rows = [(lab, {m: dev[m]["norman_2019"]["pert"][k] for m in Em}) for k, lab in nk]
+    strip_rows(ax, rows, (0.0, 0.2), step=0.15, valcol=(0.205, 0.24), fmt="{:.3f}")
+    ax.set_xticks([0, 0.1, 0.2]); ax.spines["bottom"].set_bounds(0, 0.2)
+    ax.set_xlabel("Norman 2019 (real screen): r with\nmeasured shifts, all methods low")
+
+    for ext in ("png", "pdf"):
+        fig.savefig(os.path.join(OUT, f"fig1_nomos_benchmark_plate.{ext}"), dpi=300)
+    plt.close(fig)
+
+# ------------------------------------------------------------------ Figure 2
+def figure2():
+    fig = plt.figure(figsize=(15, 6.5))
+    W, H = fig.get_size_inches()
+    sc = sf["scaling"]
+    def series(method, key="time_s"):
+        pts = sorted((r["N"], r[key]) for r in sc if r["method"] == method and key in r)
+        return np.array([p[0] for p in pts]), np.array([p[1] for p in pts])
+    cells_fmt = mpl.ticker.FuncFormatter(lambda v, _: {1e4: "10k", 5e4: "50k", 2.5e5: "250k", 1e6: "1M"}.get(v, ""))
+
+    # ---- A runtime
+    xg, yg = series("GRNBoost2"); xn, yn = series("nomos_gpu"); xc, yc = series("nomos_cpu")
+    panel_title(fig, 0.3, 6.02, "A", f"One million cells in {yn[-1] / 60:.1f} minutes on one GPU", size=12)
+    ax = axes_in(fig, 1.05, 0.95, 3.4, 4.55)
+    styles = [("GRNBoost2", "#59616D", "s", 1.8), ("nomos_cpu", NAVY, "D", 2.2), ("nomos_gpu", TEAL, "o", 2.8),
+              ("PIDC", GREY, "^", 1.6), ("CellOracleRidge", GREY, "v", 1.6)]
+    for key, c, mk, lw in styles:
+        x, y = series(key)
+        ax.plot(x, y, marker=mk, color=c, lw=lw, ms=8 if key.startswith("nomos") else 7, mec="white", mew=0.8,
+                zorder=5 if key == "nomos_gpu" else 3, clip_on=False)
+    ax.text(xg[0] * 1.02, yg[-1] * 1.5, "GRNBoost2 (16 cores)", color="#59616D", fontsize=10.8, ha="left", va="bottom")
+    ax.text(xn[-1] * 0.9, yn[-1] * 1.12, f"{yn[-1]:.1f} s", color=TEAL, fontsize=11, fontweight="bold", ha="right", va="bottom")
+    for xi, yi in zip(xn[:-1], yn[:-1]):
+        ax.text(xi * 1.12, yi * 0.84, f"{yi:.1f} s", color=TEAL, fontsize=10, ha="left", va="top", path_effects=HALO)
+    ax.text(1.3e5, yn[1] * 0.92, "nomos (one H100 GPU)", color=TEAL, fontsize=11, fontweight="bold", ha="left", va="top")
+    ax.text(xc[0] * 1.02, yc[0] * 0.42, "nomos (32 CPU cores)", color=NAVY, fontsize=10.8, fontweight="bold", ha="left", va="top")
+    for key, lab in (("PIDC", "PIDC (GPU)"), ("CellOracleRidge", "CellOracle ridge")):
+        x, y = series(key)
+        ax.text(x[-1] * 1.18, y[-1], lab, color=MUTED, fontsize=10.8, va="center", ha="left")
+    i50 = list(xn).index(50000); xa = 5e4 * 1.22
+    ax.annotate("", xy=(xa, yn[i50] * 1.03), xytext=(xa, yg[-1] * 0.98),
+                arrowprops=dict(arrowstyle="<->", color=AMBER, lw=1.3, shrinkA=0, shrinkB=0))
+    ax.plot([5e4 * 1.05, xa * 1.04], [yg[-1]] * 2, color=AMBER, lw=0.9)
+    ax.plot([5e4 * 1.05, xa * 1.04], [yn[i50]] * 2, color=AMBER, lw=0.9)
+    ax.text(xa * 1.12, yg[-1] * 0.78, f"{yg[-1] / yn[i50]:.1f}\u00d7 slower\nat 50k cells", color=AMBER, fontsize=11,
+            fontweight="bold", ha="left", va="center")
+    ax.set_xscale("log"); ax.set_yscale("log")
+    ax.set_xlim(7e3, 1.5e6); ax.set_ylim(0.15, 1000)
+    ax.set_xticks([1e4, 5e4, 2.5e5, 1e6]); ax.xaxis.set_major_formatter(cells_fmt); ax.xaxis.set_minor_locator(mpl.ticker.NullLocator())
+    ax.set_yticks([1, 10, 100, 1000]); ax.set_yticklabels(["1 s", "10 s", "100 s", "1,000 s"]); ax.yaxis.set_minor_locator(mpl.ticker.NullLocator())
+    ax.tick_params(axis="y", length=3.5)
+    ax.set_xlabel("Cells (2,000 genes, 150 regulators; log scale)")
+    ax.set_ylabel("Wall-clock time (log scale)")
+    ax.text(0.0, 1.03, "Comparison methods were timed up to 50k cells", transform=ax.transAxes, fontsize=10, color=MUTED)
+
+    # ---- B memory
+    panel_title(fig, 5.1, 6.02, "B", "GPU memory plateaus near 2.5 GB", size=12)
+    ax = axes_in(fig, 5.85, 0.95, 2.45, 4.55)
+    x, y = series("nomos_gpu", "peak_vram_mb"); y = y / 1000.0
+    ax.fill_between(x[1:], 0, y[1:], color=TEAL, alpha=0.10, lw=0)
+    ax.plot(x, y, "-o", color=TEAL, lw=2.6, ms=9, mec="white", mew=0.9, clip_on=False, zorder=4)
+    ax.text(x[0] * 1.2, y[0] - 0.03, f"{y[0]:.2f} GB", color=TEAL, fontsize=10.8, fontweight="bold", ha="left", va="center")
+    plateau = [f"{v:.2f}" for v in y[1:]]
+    if len(set(plateau)) == 1:   # one label for a flat run of identical readings
+        ax.text(np.sqrt(x[1] * x[-1]), y[1] + 0.1, f"{plateau[0]} GB\nat every larger size",
+                color=TEAL, fontsize=10.8, fontweight="bold", ha="center", va="bottom", linespacing=1.3)
+    else:
+        for xi, yi in zip(x[1:], y[1:]):
+            ax.text(xi, yi + 0.1, f"{yi:.2f} GB", color=TEAL, fontsize=10.8, fontweight="bold", ha="center", va="bottom")
+    ax.set_xscale("log"); ax.set_xlim(7e3, 1.5e6); ax.set_ylim(0, 3.2)
+    ax.set_xticks([1e4, 5e4, 2.5e5, 1e6]); ax.xaxis.set_major_formatter(cells_fmt); ax.xaxis.set_minor_locator(mpl.ticker.NullLocator())
+    ax.tick_params(axis="y", length=3.5)
+    ax.set_xlabel("Cells (log scale)"); ax.set_ylabel("Peak GPU memory, nomos (GB)")
+    ax.text(0.0, 1.03, "Cells are streamed in fixed-size blocks", transform=ax.transAxes, fontsize=10, color=MUTED)
+
+    # ---- C calibration
+    panel_title(fig, 8.6, 6.02, "C", "Zero calls on synthetic nulls; real counts & confounding inflate calls", size=11.5)
+    ax = axes_in(fig, 12.4, 0.95, 2.35, 4.55)
+    f = sf["fdr"]
+    g, p, dg, n, cf = (f["pure_gaussian_null"], f["poisson_nb_lib_null"], f["dominant_gene_nb_null"],
+                       f["norman_2019_nulls"], f["stress_confounded_master"]["alpha_0.05"])
+    def null_row(label, r):
+        return (label, r["empirical_fpr_0.05"], f"{r['selected_at_0.05']} of {r['n_candidates']:,} candidate edges called", TEAL)
+    rows = [null_row("Gaussian noise, no true edges", g),
+            null_row("Count noise, shared sequencing depth", p),
+            null_row("Count noise, three dominant genes", dg),
+            ("Norman 2019, every gene shuffled", n["all_genes_shuffled_fpr_0.05"],
+             f"{n['all_genes_shuffled_selected_0.05']} of {n['n_candidates']:,} called (20-76 across seeds)", CORAL),
+            ("Norman 2019, only regulators shuffled", n["tf_shuffled_fpr_0.05"],
+             f"{n['tf_shuffled_selected_0.05']} edges called vs {n['real_selected_0.05']} on the real data", CORAL),
+            ("Synthetic network, 80% hidden confounding", cf["empirical_fdr"],
+             f"{cf['selected'] - cf['tp']} of {cf['selected']} called edges are false", CORAL)]
+    lab_tr = mpl.transforms.blended_transform_factory(fig.transFigure, ax.transData)
+    x_lab = 8.92 / W
+    ax.fill_betweenx([-0.55, 5.35], 0, 0.05, color="#EEF1F4", lw=0, zorder=0)
+    ax.plot([0.05, 0.05], [-0.55, 5.35], color="#555555", lw=0.9, ls=(0, (4, 3)), zorder=1)
+    ax.text(0.05, 1.012, "nominal 0.05", transform=ax.get_xaxis_transform(), fontsize=10, color=MUTED, ha="center", va="bottom")
+    for i, (lab, v, note, c) in enumerate(rows):
+        ax.text(x_lab, i - 0.04, lab, transform=lab_tr, fontsize=11, color=INK, va="bottom", ha="left")
+        ax.text(x_lab, i + 0.06, note, transform=lab_tr, fontsize=9.8, color=c if c == CORAL else MUTED, va="top", ha="left")
+        ax.plot([0, v], [i, i], color=c, lw=2.4, solid_capstyle="butt", zorder=3)
+        ax.plot(v, i, "o", ms=10, color=c, mec="white", mew=0.9, zorder=4, clip_on=False)
+        txt = "0" if v == 0 else f"{v:.5f}" if v < 0.001 else f"{v:.3f}" if v < 0.1 else f"{v:.2f}"
+        ax.text(0.78, i, txt, fontsize=11.5, color=c, fontweight="bold", va="center", ha="right", zorder=5)
+    ax.plot([x_lab, 14.75 / W], [2.5, 2.5], transform=mpl.transforms.blended_transform_factory(fig.transFigure, ax.transData),
+            color="#B9BEC6", lw=0.8, ls=":", clip_on=False)
+    ax.text(x_lab, 5.62, "Residual compositional & shared confounding inflate calls; split by donor/batch.", transform=lab_tr,
+            fontsize=10, color=CORAL, style="italic", va="center", ha="left")
+    ax.set_xlim(0, 0.78); ax.set_ylim(5.9, -0.55)
+    ax.set_xticks([0, 0.2, 0.4, 0.6]); ax.spines["bottom"].set_bounds(0, 0.6)
+    ax.set_yticks([]); ax.spines["left"].set_visible(False)
+    ax.set_xlabel("Null edges called (rows 1\u20135)\nor false discovery rate (row 6)")
+
+    for ext in ("png", "pdf"):
+        fig.savefig(os.path.join(OUT, f"fig2_nomos_scaling_calibration.{ext}"), dpi=300)
+    plt.close(fig)
+
+if __name__ == "__main__":
+    figure1(); figure2()

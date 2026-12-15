@@ -1,0 +1,186 @@
+"""Comprehensive pytest suite for nomos (CPU + CUDA, edge cases, audit regressions, streaming, e-BH)."""
+import numpy as np
+import pandas as pd
+import pytest
+import scipy.sparse as sp
+import torch
+import anndata as ad
+
+import nomos
+
+
+def _make_synthetic_counts(n_cells=600, n_genes=40, n_tfs=6, seed=0):
+    rng = np.random.default_rng(seed)
+    B = np.zeros((n_genes, n_tfs))
+    for t in range(n_tfs):
+        tgts = rng.choice(np.arange(n_tfs, n_genes), size=5, replace=False)
+        B[tgts, t] = rng.choice([-1.0, 1.0], size=5) * 0.9
+    H = rng.normal(0, 1, size=(n_cells, 2))
+    Lam = rng.normal(0, 0.7, size=(n_genes, 2))
+    Zt = (rng.gamma(1.4, 1.0, size=(n_cells, n_tfs)) - 1.4) / np.sqrt(1.4) + H @ Lam[:n_tfs].T
+    Zn = Zt @ B[n_tfs:].T + H @ Lam[n_tfs:].T + 0.5 * rng.normal(size=(n_cells, n_genes - n_tfs))
+    Z = np.concatenate([Zt, Zn], axis=1)
+    lib = np.exp(0.3 * H[:, 0] + rng.normal(0, 0.2, size=n_cells))
+    Y = rng.poisson(lib[:, None] * np.exp(np.clip(0.5 * Z - 0.5, -5, 4))).astype(np.float32)
+    genes = [f"TF{i}" if i < n_tfs else f"G{i}" for i in range(n_genes)]
+    true_edges = {(t, g) for g in range(n_tfs, n_genes) for t in range(n_tfs) if abs(B[g, t]) > 1e-6}
+    return Y, genes, genes[:n_tfs], true_edges
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_counts_anndata_and_determinism(device):
+    Y, genes, tfs, true_edges = _make_synthetic_counts(seed=7)
+    adata = ad.AnnData(X=sp.csr_matrix(Y))
+    adata.var_names = genes
+
+    m1 = nomos.Nomos(device=device, seed=123)
+    r1 = m1.fit(adata, tf_names=tfs, compute_fdr=True)
+    m2 = nomos.Nomos(device=device, seed=123)
+    r2 = m2.fit(adata, tf_names=tfs, compute_fdr=True)
+
+    assert r1.weights.shape == (len(tfs), len(genes))
+    assert np.allclose(r1.weights, r2.weights, atol=1e-4)
+    assert r1.diagnostics["kappa_shot"] > 0.9
+    assert r1.diagnostics["K_conf"] >= 1
+    assert r1.qvalues is not None and r1.evalues is not None
+
+    df = r1.regulons(top_k=len(true_edges))
+    g2i = {g: i for i, g in enumerate(genes)}
+    hits = sum(1 for u, v in zip(df["tf"], df["target"]) if (g2i[u], g2i[v]) in true_edges)
+    density = len(true_edges) / (len(tfs) * (len(genes) - 1))
+    epr = (hits / len(true_edges)) / density
+    assert epr > 3.0, f"Expected EPR > 3.0, got {epr:.2f}"
+
+    shift = m1.simulate_perturbation({"TF0": 2.0})
+    assert isinstance(shift, pd.Series) and len(shift) == len(genes)
+    assert np.isfinite(shift.values).all()
+    assert abs(shift["TF0"] - 2.0) < 1e-4
+
+    act = m1.cell_activity(adata)
+    assert act.shape == (Y.shape[0], len(tfs))
+    r1.to_anndata(adata)
+    assert "nomos" in adata.uns
+
+
+def test_silent_unexpressed_tf_zero_weights_and_safe_perturbation():
+    """Regression test: all-zero count TF must have exact 0 weights and never explode perturbation shifts."""
+    Y, genes, tfs, _ = _make_synthetic_counts(n_cells=600, n_genes=40, n_tfs=6, seed=11)
+    # Append an all-zero unexpressed regulator column
+    Y_aug = np.column_stack([np.zeros(Y.shape[0], dtype=np.float32), Y])
+    genes_aug = ["SILENT_TF"] + genes
+    tfs_aug = ["SILENT_TF"] + tfs
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    m = nomos.Nomos(device=dev, seed=42)
+    res = m.fit(Y_aug, tf_names=tfs_aug, gene_names=genes_aug, compute_fdr=True)
+    assert float(np.max(np.abs(res.weights[0, :]))) == 0.0
+    assert float(np.max(np.abs(res.weights[:, 0]))) == 0.0
+    assert int(res.selected[0, :].sum()) == 0
+    shift = m.simulate_perturbation({"SILENT_TF": 1.0, "TF0": 1.0})
+    assert np.isfinite(shift.values).all()
+    assert float(np.max(np.abs(shift.values))) < 10.0
+
+
+def test_epistasis_gate_rejects_pure_null():
+    """Regression test: leak-free 2-fold CV epistasis gate must return R_epi == 0 on pure IID noise."""
+    rng = np.random.default_rng(123)
+    X_noise = rng.normal(0, 1, size=(600, 80)).astype(np.float32)
+    res = nomos.Nomos(device="cpu", seed=42).fit(X_noise, tf_names=list(range(20)), compute_fdr=False)
+    assert res.diagnostics["R_epi"] == 0
+
+
+def test_tf_to_tf_leave_self_out_gcv_not_inflated_on_null():
+    """Regression test: leave-self-out GCV alpha must not inflate TF->TF weights vs TF->non-TF on null noise."""
+    rng = np.random.default_rng(77)
+    X_noise = rng.normal(0, 1, size=(500, 60)).astype(np.float32)
+    res = nomos.Nomos(device="cpu", seed=42).fit(X_noise, tf_names=list(range(15)), compute_fdr=False)
+    W_tt = res.weights[:, :15]
+    W_tn = res.weights[:, 15:]
+    mean_tt = float(np.mean(np.abs(W_tt[W_tt != 0]))) if np.any(W_tt != 0) else 0.0
+    mean_tn = float(np.mean(np.abs(W_tn)))
+    assert mean_tt < 3.0 * max(mean_tn, 1e-6), f"TF->TF weights inflated: {mean_tt:.4f} vs {mean_tn:.4f}"
+
+
+def test_weighted_ebh_evalue_validity_on_null():
+    """Regression test: Ren-Barber Mirror e-values + Wang-Ramdas weighted e-BH obey E[e] <= 1 on null."""
+    rng = np.random.default_rng(99)
+    X_null = rng.normal(0, 1, size=(1000, 30)).astype(np.float32)
+    prior = np.zeros((6, 30), dtype=np.float32)
+    prior[0, :] = 100.0  # extreme sharp prior
+    res = nomos.Nomos(device="cpu", seed=42).fit(X_null, tf_names=list(range(6)), prior=prior, compute_fdr=True, fdr_alpha=0.05)
+    assert float(np.mean(res.evalues)) <= 1.0 + 1e-6
+    assert int(res.selected.sum()) == 0
+
+
+def test_compositional_dominant_gene_shuffled_null():
+    """Regression test: leave-gene-out exposure prevents dominant genes from triggering false calls on independent NB counts."""
+    rng = np.random.default_rng(5)
+    N, G = 1500, 50
+    means = np.full(G, 0.4)
+    means[:3] = 40.0  # 3 dominant genes carrying >85% of UMI counts!
+    Y = rng.negative_binomial(n=2.0, p=2.0 / (2.0 + means[None, :]), size=(N, G)).astype(np.float32)
+    res = nomos.Nomos(device="cpu", seed=42).fit(Y, tf_names=list(range(10)), compute_fdr=True, fdr_alpha=0.05)
+    assert int(res.selected.sum()) <= 3, f"Compositional leak called {int(res.selected.sum())} null edges"
+
+
+def test_negative_feedback_cycle_directionality():
+    rng = np.random.default_rng(42)
+    N, G, T = 1500, 12, 4
+    B = np.zeros((G, G))
+    B[1, 0] = 0.75
+    B[0, 1] = -0.75
+    B[2, 1] = 0.70
+    B[3, 2] = 0.65
+    for g in range(T, G):
+        B[g, g % T] = 0.75
+    eps = (rng.gamma(1.3, 1.0, size=(N, G)) - 1.3) / np.sqrt(1.3)
+    Z = (eps @ np.linalg.inv(np.eye(G) - B).T).astype(np.float32)
+
+    res = nomos.Nomos(device="cpu", seed=42).fit(Z, tf_names=list(range(T)), compute_fdr=False)
+    assert res.diagnostics["kappa_shot"] < 0.1
+    assert res.weights[0, 1] > 0.1 and res.weights[1, 0] < -0.1
+    assert abs(res.weights[1, 2]) > abs(res.weights[2, 1])
+
+
+def test_streaming_matches_inmemory_on_continuous_and_counts():
+    """Regression test: streaming path (N=32,769) agrees tightly with in-memory (N=32,768) on BOTH counts and skewed continuous data."""
+    Y, genes, tfs, _ = _make_synthetic_counts(n_cells=32769, n_genes=25, n_tfs=5, seed=5)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    # 1. Counts
+    r_mem = nomos.Nomos(device=dev, seed=42).fit(Y[:32768], tf_names=list(range(5)), gene_names=genes, compute_fdr=True)
+    r_str = nomos.Nomos(device=dev, seed=42, chunk_size=8192).fit(Y, tf_names=list(range(5)), gene_names=genes, compute_fdr=True)
+    corr_c = float(np.corrcoef(r_mem.weights.ravel(), r_str.weights.ravel())[0, 1])
+    assert corr_c > 0.99, f"Counts streaming corr too low: {corr_c:.4f}"
+
+    # 2. Skewed continuous (tests StreamingCopulaMapper!)
+    X_cont = np.log1p(Y * 10.0)
+    rc_mem = nomos.Nomos(device=dev, seed=42).fit(X_cont[:32768], tf_names=list(range(5)), gene_names=genes, compute_fdr=True)
+    rc_str = nomos.Nomos(device=dev, seed=42, chunk_size=8192).fit(X_cont, tf_names=list(range(5)), gene_names=genes, compute_fdr=True)
+    corr_cont = float(np.corrcoef(rc_mem.weights.ravel(), rc_str.weights.ravel())[0, 1])
+    assert corr_cont > 0.985, f"Continuous streaming copula corr too low: {corr_cont:.4f}"
+
+
+def test_defensive_api_validation_and_rng_isolation():
+    """Verify COO sparse support, missing layer KeyError, missing FDR ValueError, and caller RNG isolation."""
+    Y, genes, tfs, _ = _make_synthetic_counts(n_cells=100, n_genes=20, n_tfs=4, seed=3)
+    # Direct COO sparse input must work cleanly
+    res_coo = nomos.Nomos(device="cpu", seed=42).fit(sp.coo_matrix(Y), tf_names=list(range(4)), gene_names=genes, compute_fdr=False)
+    assert np.isfinite(res_coo.weights).all()
+    adata = ad.AnnData(X=sp.csr_matrix(Y))
+    adata.var_names = genes
+
+    np.random.seed(999)
+    before = np.random.rand()
+    np.random.seed(999)
+    _ = np.random.rand()
+    # Fit must NOT disturb global np.random state
+    np.random.seed(999)
+    res = nomos.Nomos(device="cpu", seed=42).fit(adata, tf_names=tfs, compute_fdr=False)
+    after = np.random.rand()
+    assert abs(before - after) < 1e-12
+
+    with pytest.raises(KeyError):
+        nomos.Nomos(device="cpu").fit(adata, tf_names=tfs, layer="nonexistent_layer")
+    with pytest.raises(ValueError):
+        res.regulons(fdr=0.05)
+    with pytest.raises(ValueError):
+        nomos.Nomos(device="cpu").fit(adata, tf_names=tfs, pseudotime=np.zeros(5))
