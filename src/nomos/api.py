@@ -149,6 +149,8 @@ class Nomos:
                 prior_arr = prior.reindex(index=tfs, columns=genes, fill_value=0.0).to_numpy(dtype=np.float32)
             else:
                 prior_arr = np.asarray(prior, dtype=np.float32)
+                if prior_arr.shape != (len(tf_idx), len(genes)):
+                    raise ValueError(f"prior array shape {prior_arr.shape} must match (n_tfs={len(tf_idx)}, n_genes={len(genes)}).")
 
         core = fit_nomos_core(
             X,
@@ -175,6 +177,7 @@ class Nomos:
             local_weights=core["W_local"],
             diagnostics={
                 "kappa_shot": core["kappa_shot"],
+                "rho_lib": core.get("rho_lib", 0.0),
                 "K_conf": core["K_conf"],
                 "M_states": core["M_states"],
                 "R_epi": core["epi_info"]["R_epi"],
@@ -216,8 +219,8 @@ class Nomos:
         epi = st["epi_info"]
         if epi["R_epi"] > 0 and epi["C"] is not None:
             Z0_tf = st["Z_log_cloud"][:, tf_idx]
-            sa0 = np.tanh(Z0_tf[:, epi["act_t"]])
-            st["base_epi"] = ((sa0[:, epi["iu"]] * sa0[:, epi["ju"]]) @ epi["proj"]) @ epi["C"]
+            sa0 = np.tanh(Z0_tf[:, epi["act_t"]]) - epi["mu_th"]
+            st["base_epi"] = (((sa0[:, epi["iu"]] * sa0[:, epi["ju"]]) - epi["mu_p"]) @ epi["proj"]) @ epi["C"]
         else:
             st["base_epi"] = None
 
@@ -257,8 +260,8 @@ class Nomos:
             sd_tf = np.where(active_mask[tf_idx] & (sd[tf_idx] > 1e-6), sd[tf_idx], 1.0)
             dz_tf = np.where(active_mask[tf_idx] & (sd[tf_idx] > 1e-6), state[tf_idx] / sd_tf, 0.0)
             Z_p = Z0_tf + dz_tf[None, :]
-            sa_p = np.tanh(Z_p[:, epi["act_t"]])
-            d_epi = (((sa_p[:, epi["iu"]] * sa_p[:, epi["ju"]]) @ epi["proj"]) @ epi["C"] - st["base_epi"]).mean(axis=0) * sd
+            sa_p = np.tanh(Z_p[:, epi["act_t"]]) - epi["mu_th"]
+            d_epi = ((((sa_p[:, epi["iu"]] * sa_p[:, epi["ju"]]) - epi["mu_p"]) @ epi["proj"]) @ epi["C"] - st["base_epi"]).mean(axis=0) * sd
             state = state + np.where(active_mask, d_epi, 0.0)
             for gi, dv in idx_deltas.items():
                 state[gi] = dv

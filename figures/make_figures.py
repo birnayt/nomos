@@ -109,7 +109,13 @@ def figure1():
     suites = [("stress", "Analytical stress tests"), ("beeline_syn", "Simulated trajectories"),
               ("beeline_cur", "Curated Boolean models"), ("beeline_real", "Real tissue, ChIP-seq truth"),
               ("perturbseq", "Real CRISPR screens")]
-    panel_title(fig, 0.25, 10.1, "A", "Top mean early precision in three of five development suites")
+    def suite_best(cat):
+        ts = [t for t in TASKS if CAT[t] == cat]
+        mean = {m: np.mean([dev[m][t]["epr"] for t in ts]) for m in ORDER if all(t in dev[m] for t in ts)}
+        return max(mean, key=mean.get)
+    n_lead = sum(suite_best(c) in (OBS, PT) for c, _ in suites)
+    words = ["zero", "one", "two", "three", "four", "five"]
+    panel_title(fig, 0.25, 10.1, "A", f"Top mean early precision in {words[n_lead]} of {words[len(suites)]} development suites")
     x0, w, gap = 2.15, 2.42, 0.28
     for j, (cat, title) in enumerate(suites):
         ax = axes_in(fig, x0 + j * (w + gap), 7.6, w, 1.95)
@@ -151,11 +157,11 @@ def figure1():
                handletextpad=0.3, columnspacing=1.6, borderaxespad=0)
 
     # ---- B: real perturbation screens
-    panel_title(fig, 0.25, 6.62, "B", "nomos ranks first on all three real CRISPR screens")
+    panel_title(fig, 0.25, 6.62, "B", "Real CRISPR screens: first on Norman & Adamson; top AUPRC on Replogle")
     Bm = [OBS, "GRNBoost2", "PIDC", "CellOracleRidge", "Lasso", "PartialCorr", "Pearson"]
     sets = [("Norman 2019", "K562 activation screen", {m: dev[m]["norman_2019"] for m in Bm}, False),
             ("Adamson 2016", "K562 stress knockdown", {m: dev[m]["adamson_2016_upr"] for m in Bm}, False),
-            ("Replogle 2022", "RPE1", {m: blind[m]["blind_replogle_rpe1"] for m in Bm}, True)]
+            ("Replogle 2022", "RPE1 \u00b7 held-out", {m: blind[m]["blind_replogle_rpe1"] for m in Bm}, True)]
     bx, bw, bgap = 2.15, 1.98, 0.26
     for j, (t1, t2, d, is_blind) in enumerate(sets):
         ax = axes_in(fig, bx + j * (bw + bgap), 4.3, bw, 1.7)
@@ -169,21 +175,24 @@ def figure1():
                 fold = d[OBS]["epr"] / d[m]["epr"]
                 ax.text(max(d[m]["epr"], d[m]["auprc_ratio"]) + 0.05 * hi, i, f"{fold:.1f}\u00d7 lower",
                         fontsize=10, color=AMBER, va="center", fontweight="bold")
-        ax.text(d[OBS]["epr"] - 0.03 * hi, 0, f"{d[OBS]['epr']:.2f}", color="white", fontsize=10.5,
+        x_val = d[OBS]["epr"] - 0.03 * hi   # value sits at the bar end, or left of the diamond if they would collide
+        if d[OBS]["auprc_ratio"] > x_val - 0.27 * hi:
+            x_val = d[OBS]["auprc_ratio"] - 0.06 * hi
+        ax.text(x_val, 0, f"{d[OBS]['epr']:.2f}", color="white", fontsize=10.5,
                 fontweight="bold", va="center", ha="right", zorder=5)
         ax.axvline(1.0, color="#555555", lw=0.9, ls=(0, (4, 3)), zorder=3)
         ax.set_xlim(0, hi * 1.12)
         method_rows(ax, Bm, show=(j == 0))
         ax.set_title(t1, fontsize=11.8, loc="left", pad=19, color=AMBER if is_blind else INK,
                      fontweight="bold" if is_blind else "normal")
-        ax.text(0, 1.02, t2 + (" \u00b7 blind held-out" if is_blind else ""), transform=ax.transAxes,
+        ax.text(0, 1.02, t2, transform=ax.transAxes,
                 fontsize=9.8, color=AMBER if is_blind else MUTED, va="bottom")
         if j == 1:
             ax.set_xlabel("Fold over random.  Bar: early precision \u00b7 \u25c7: precision-recall area\n"
                           "Networks fitted on unperturbed control cells only", labelpad=5)
 
     # ---- C: blind held-out sets
-    panel_title(fig, 8.95, 6.62, "C", "Held-out sets: first on dyn-BFC and the Replogle screen")
+    panel_title(fig, 8.95, 6.62, "C", "Held-out sets: first on dyn-BFC and Replogle AUPRC")
     rows_def = [("dyn-BFC-2000-1", "Simulated bifurcation (dyn-BFC)"), ("mCAD-2000-1", "Cortical area model (mCAD)"),
                 ("mCAD-2000-1-50", "mCAD, 50% dropout"), ("mCAD-2000-1-70", "mCAD, 70% dropout"),
                 ("blind_real_hHep", "Human hepatocytes (hHep)"), ("blind_real_mHSC-GM", "Mouse blood, myeloid (mHSC-GM)"),
@@ -208,7 +217,7 @@ def figure1():
                         Line2D([], [], ls=(0, (4, 3)), color="#555555", lw=0.9, label="random")],
                loc="lower left", bbox_to_anchor=(9.3 / W, 3.42 / H), ncol=4, fontsize=10.5,
                handletextpad=0.2, columnspacing=1.4, borderaxespad=0)
-    fig.text(9.27 / W, 6.36 / H, "Held-out sets (re-scored on v1.0.1 after bug fixes; zero held-out tuning)", fontsize=9.6, color=AMBER, va="baseline")
+    fig.text(9.27 / W, 6.36 / H, "Held-out sets (first blind on v1.0.0; re-scored on v1.1.0)", fontsize=9.6, color=AMBER, va="baseline")
 
     # ---- D: edge direction
     panel_title(fig, 0.25, 3.0, "D", "Cell ordering lifts edge-direction accuracy")
@@ -254,7 +263,7 @@ def figure1():
     rows = [(lab, {m: dev[m]["norman_2019"]["pert"][k] for m in Em}) for k, lab in nk]
     strip_rows(ax, rows, (0.0, 0.2), step=0.15, valcol=(0.205, 0.24), fmt="{:.3f}")
     ax.set_xticks([0, 0.1, 0.2]); ax.spines["bottom"].set_bounds(0, 0.2)
-    ax.set_xlabel("Norman 2019 (real screen): r with\nmeasured shifts, all methods low")
+    ax.set_xlabel("Norman 2019 (linear rollout): r with\nmeasured shifts, all methods low", fontsize=10.8)
 
     for ext in ("png", "pdf"):
         fig.savefig(os.path.join(OUT, f"fig1_nomos_benchmark_plate.{ext}"), dpi=300)
@@ -262,7 +271,7 @@ def figure1():
 
 # ------------------------------------------------------------------ Figure 2
 def figure2():
-    fig = plt.figure(figsize=(15, 6.5))
+    fig = plt.figure(figsize=(17.9, 7.2))
     W, H = fig.get_size_inches()
     sc = sf["scaling"]
     def series(method, key="time_s"):
@@ -272,49 +281,51 @@ def figure2():
 
     # ---- A runtime
     xg, yg = series("GRNBoost2"); xn, yn = series("nomos_gpu"); xc, yc = series("nomos_cpu")
-    panel_title(fig, 0.3, 6.02, "A", f"One million cells in {yn[-1] / 60:.1f} minutes on one GPU", size=12)
-    ax = axes_in(fig, 1.05, 0.95, 3.4, 4.55)
+    panel_title(fig, 0.3, 6.72, "A", f"One million cells in {yn[-1] / 60:.1f} minutes on one GPU", size=12)
+    ax = axes_in(fig, 1.05, 0.95, 5.0, 5.25)
     styles = [("GRNBoost2", "#59616D", "s", 1.8), ("nomos_cpu", NAVY, "D", 2.2), ("nomos_gpu", TEAL, "o", 2.8),
               ("PIDC", GREY, "^", 1.6), ("CellOracleRidge", GREY, "v", 1.6)]
     for key, c, mk, lw in styles:
         x, y = series(key)
         ax.plot(x, y, marker=mk, color=c, lw=lw, ms=8 if key.startswith("nomos") else 7, mec="white", mew=0.8,
                 zorder=5 if key == "nomos_gpu" else 3, clip_on=False)
-    ax.text(xg[0] * 1.02, yg[-1] * 1.5, "GRNBoost2 (16 cores)", color="#59616D", fontsize=10.8, ha="left", va="bottom")
+    # line-start labels in a left gutter, each level with its own first mark
+    ax.text(xg[0] * 0.86, yg[0], "GRNBoost2 (16 cores)", color="#59616D", fontsize=10.4, ha="right", va="center")
+    ax.text(xc[0] * 0.86, yc[0], "nomos (32 CPU cores)", color=NAVY, fontsize=10.4, fontweight="bold", ha="right", va="center")
     ax.text(xn[-1] * 0.9, yn[-1] * 1.12, f"{yn[-1]:.1f} s", color=TEAL, fontsize=11, fontweight="bold", ha="right", va="bottom")
     for xi, yi in zip(xn[:-1], yn[:-1]):
         ax.text(xi * 1.12, yi * 0.84, f"{yi:.1f} s", color=TEAL, fontsize=10, ha="left", va="top", path_effects=HALO)
     ax.text(1.3e5, yn[1] * 0.92, "nomos (one H100 GPU)", color=TEAL, fontsize=11, fontweight="bold", ha="left", va="top")
-    ax.text(xc[0] * 1.02, yc[0] * 0.42, "nomos (32 CPU cores)", color=NAVY, fontsize=10.8, fontweight="bold", ha="left", va="top")
     for key, lab in (("PIDC", "PIDC (GPU)"), ("CellOracleRidge", "CellOracle ridge")):
         x, y = series(key)
         ax.text(x[-1] * 1.18, y[-1], lab, color=MUTED, fontsize=10.8, va="center", ha="left")
-    i50 = list(xn).index(50000); xa = 5e4 * 1.22
-    ax.annotate("", xy=(xa, yn[i50] * 1.03), xytext=(xa, yg[-1] * 0.98),
+    i50 = list(xn).index(50000); xa = 5e4 * 1.3
+    ax.annotate("", xy=(xa, yn[i50]), xytext=(xa, yg[-1]),
                 arrowprops=dict(arrowstyle="<->", color=AMBER, lw=1.3, shrinkA=0, shrinkB=0))
-    ax.plot([5e4 * 1.05, xa * 1.04], [yg[-1]] * 2, color=AMBER, lw=0.9)
-    ax.plot([5e4 * 1.05, xa * 1.04], [yn[i50]] * 2, color=AMBER, lw=0.9)
-    ax.text(xa * 1.12, yg[-1] * 0.78, f"{yg[-1] / yn[i50]:.1f}\u00d7 slower\nat 50k cells", color=AMBER, fontsize=11,
-            fontweight="bold", ha="left", va="center")
+    for yy in (yg[-1], yn[i50]):   # bracket ticks from each 50k mark to the arrow
+        ax.plot([5e4 * 1.09, xa * 1.06], [yy, yy], color=AMBER, lw=0.9)
+    ax.text(xa, yg[-1] * 1.3, f"{yg[-1] / yn[i50]:.1f}\u00d7 slower\nat 50k cells", color=AMBER, fontsize=11,
+            fontweight="bold", ha="center", va="bottom")
     ax.set_xscale("log"); ax.set_yscale("log")
-    ax.set_xlim(7e3, 1.5e6); ax.set_ylim(0.15, 1000)
+    ax.set_xlim(4.0e2, 1.5e6); ax.set_ylim(0.15, 1000)
     ax.set_xticks([1e4, 5e4, 2.5e5, 1e6]); ax.xaxis.set_major_formatter(cells_fmt); ax.xaxis.set_minor_locator(mpl.ticker.NullLocator())
     ax.set_yticks([1, 10, 100, 1000]); ax.set_yticklabels(["1 s", "10 s", "100 s", "1,000 s"]); ax.yaxis.set_minor_locator(mpl.ticker.NullLocator())
     ax.tick_params(axis="y", length=3.5)
     ax.set_xlabel("Cells (2,000 genes, 150 regulators; log scale)")
     ax.set_ylabel("Wall-clock time (log scale)")
-    ax.text(0.0, 1.03, "Comparison methods were timed up to 50k cells", transform=ax.transAxes, fontsize=10, color=MUTED)
+    ax.text(0.0, 1.03, "Matched rank-6 sparse CSR inputs; comparisons timed to 50k", transform=ax.transAxes, fontsize=10, color=MUTED)
 
     # ---- B memory
-    panel_title(fig, 5.1, 6.02, "B", "GPU memory plateaus near 2.5 GB", size=12)
-    ax = axes_in(fig, 5.85, 0.95, 2.45, 4.55)
+    vram = series("nomos_gpu", "peak_vram_mb")[1] / 1000.0
+    panel_title(fig, 6.75, 6.72, "B", f"GPU memory plateaus near {vram[1:].mean():.1f} GB", size=12)
+    ax = axes_in(fig, 7.5, 0.95, 2.45, 5.25)
     x, y = series("nomos_gpu", "peak_vram_mb"); y = y / 1000.0
     ax.fill_between(x[1:], 0, y[1:], color=TEAL, alpha=0.10, lw=0)
     ax.plot(x, y, "-o", color=TEAL, lw=2.6, ms=9, mec="white", mew=0.9, clip_on=False, zorder=4)
     ax.text(x[0] * 1.2, y[0] - 0.03, f"{y[0]:.2f} GB", color=TEAL, fontsize=10.8, fontweight="bold", ha="left", va="center")
     plateau = [f"{v:.2f}" for v in y[1:]]
-    if len(set(plateau)) == 1:   # one label for a flat run of identical readings
-        ax.text(np.sqrt(x[1] * x[-1]), y[1] + 0.1, f"{plateau[0]} GB\nat every larger size",
+    if (np.max(y[1:]) - np.min(y[1:])) <= 0.05:   # one label for a flat run of identical readings
+        ax.text(np.sqrt(x[1] * x[-1]), y[1] + 0.1, f"~{np.mean(y[1:]):.2f} GB\nat every larger size",
                 color=TEAL, fontsize=10.8, fontweight="bold", ha="center", va="bottom", linespacing=1.3)
     else:
         for xi, yi in zip(x[1:], y[1:]):
@@ -326,24 +337,33 @@ def figure2():
     ax.text(0.0, 1.03, "Cells are streamed in fixed-size blocks", transform=ax.transAxes, fontsize=10, color=MUTED)
 
     # ---- C calibration
-    panel_title(fig, 8.6, 6.02, "C", "Zero calls on synthetic nulls; real counts & confounding inflate calls", size=11.5)
-    ax = axes_in(fig, 12.4, 0.95, 2.35, 4.55)
+    panel_title(fig, 10.3, 6.72, "C", "Zero calls on shuffled nulls; true-network FDP varies with regime", size=12)
+    ax = axes_in(fig, 14.6, 0.95, 2.35, 5.25)
     f = sf["fdr"]
     g, p, dg, n, cf = (f["pure_gaussian_null"], f["poisson_nb_lib_null"], f["dominant_gene_nb_null"],
                        f["norman_2019_nulls"], f["stress_confounded_master"]["alpha_0.05"])
     def null_row(label, r):
         return (label, r["empirical_fpr_0.05"], f"{r['selected_at_0.05']} of {r['n_candidates']:,} candidate edges called", TEAL)
+    def shuffled_row(label, key, tail):
+        seeds = n[f"{key}_selected_5seeds"]
+        clean = sum(v == 0 for v in seeds)
+        if clean == len(seeds):
+            note = f"0 of {n['n_candidates']:,} called on {clean} of {len(seeds)} seeds{tail}"
+        else:
+            note = f"{min(seeds)}-{max(seeds)} of {n['n_candidates']:,} called across {len(seeds)} seeds{tail}"
+        return (label, n[f"{key}_fpr_0.05"], note, TEAL if n[f"{key}_fpr_0.05"] <= 0.05 else CORAL)
+    epi_clean = not any(n["all_genes_shuffled_R_epi_5seeds"])
     rows = [null_row("Gaussian noise, no true edges", g),
             null_row("Count noise, shared sequencing depth", p),
             null_row("Count noise, three dominant genes", dg),
-            ("Norman 2019, every gene shuffled", n["all_genes_shuffled_fpr_0.05"],
-             f"{n['all_genes_shuffled_selected_0.05']} of {n['n_candidates']:,} called (20-76 across seeds)", CORAL),
-            ("Norman 2019, only regulators shuffled", n["tf_shuffled_fpr_0.05"],
-             f"{n['tf_shuffled_selected_0.05']} edges called vs {n['real_selected_0.05']} on the real data", CORAL),
+            shuffled_row("Norman 2019, every gene shuffled", "all_genes_shuffled",
+                         "; no epistasis calls" if epi_clean else ""),
+            shuffled_row("Norman 2019, only regulators shuffled", "tf_shuffled",
+                         f" vs {n['real_selected_0.05']} real"),
             ("Synthetic network, 80% hidden confounding", cf["empirical_fdr"],
              f"{cf['selected'] - cf['tp']} of {cf['selected']} called edges are false", CORAL)]
     lab_tr = mpl.transforms.blended_transform_factory(fig.transFigure, ax.transData)
-    x_lab = 8.92 / W
+    x_lab = 10.62 / W
     ax.fill_betweenx([-0.55, 5.35], 0, 0.05, color="#EEF1F4", lw=0, zorder=0)
     ax.plot([0.05, 0.05], [-0.55, 5.35], color="#555555", lw=0.9, ls=(0, (4, 3)), zorder=1)
     ax.text(0.05, 1.012, "nominal 0.05", transform=ax.get_xaxis_transform(), fontsize=10, color=MUTED, ha="center", va="bottom")
@@ -353,15 +373,15 @@ def figure2():
         ax.plot([0, v], [i, i], color=c, lw=2.4, solid_capstyle="butt", zorder=3)
         ax.plot(v, i, "o", ms=10, color=c, mec="white", mew=0.9, zorder=4, clip_on=False)
         txt = "0" if v == 0 else f"{v:.5f}" if v < 0.001 else f"{v:.3f}" if v < 0.1 else f"{v:.2f}"
-        ax.text(0.78, i, txt, fontsize=11.5, color=c, fontweight="bold", va="center", ha="right", zorder=5)
-    ax.plot([x_lab, 14.75 / W], [2.5, 2.5], transform=mpl.transforms.blended_transform_factory(fig.transFigure, ax.transData),
+        ax.text(0.85, i, txt, fontsize=11.5, color=c, fontweight="bold", va="center", ha="right", zorder=5)
+    ax.plot([x_lab, 16.95 / W], [4.5, 4.5], transform=mpl.transforms.blended_transform_factory(fig.transFigure, ax.transData),
             color="#B9BEC6", lw=0.8, ls=":", clip_on=False)
-    ax.text(x_lab, 5.62, "Residual compositional & shared confounding inflate calls; split by donor/batch.", transform=lab_tr,
+    ax.text(x_lab, 5.62, "With true edges, FDP ranges 0.03-0.92 across depth, skew & confounding.", transform=lab_tr,
             fontsize=10, color=CORAL, style="italic", va="center", ha="left")
-    ax.set_xlim(0, 0.78); ax.set_ylim(5.9, -0.55)
+    ax.set_xlim(0, 0.85); ax.set_ylim(5.9, -0.55)
     ax.set_xticks([0, 0.2, 0.4, 0.6]); ax.spines["bottom"].set_bounds(0, 0.6)
     ax.set_yticks([]); ax.spines["left"].set_visible(False)
-    ax.set_xlabel("Null edges called (rows 1\u20135)\nor false discovery rate (row 6)")
+    ax.set_xlabel("Fraction of null edges called (rows 1\u20135)\nor false discovery proportion (FDP, row 6)")
 
     for ext in ("png", "pdf"):
         fig.savefig(os.path.join(OUT, f"fig2_nomos_scaling_calibration.{ext}"), dpi=300)

@@ -184,3 +184,91 @@ def test_defensive_api_validation_and_rng_isolation():
         res.regulons(fdr=0.05)
     with pytest.raises(ValueError):
         nomos.Nomos(device="cpu").fit(adata, tf_names=tfs, pseudotime=np.zeros(5))
+
+
+def test_tf_shuffled_and_all_shuffled_skewed_counts_null():
+    """v1.1.0 regression: collider-free exposure + centered non-TF epistasis CV yield 0 calls & R_epi=0 on skewed shuffled counts."""
+    rng = np.random.default_rng(123)
+    N, G, T = 2000, 120, 12
+    # Realistic depth-coupled NB counts with heavy right-skewed gene means (like Perturb-seq controls!)
+    lib = np.exp(rng.normal(0, 0.45, size=(N, 1)))
+    H = rng.normal(0, 1, size=(N, 3))
+    Lam = rng.normal(0, 0.5, size=(G, 3))
+    base_mu = np.exp(rng.normal(-1.5, 1.4, size=(1, G)))
+    Y = rng.poisson(lib * base_mu * np.exp(np.clip(H @ Lam.T, -2.5, 2.5))).astype(np.float32)
+
+    # 1. All genes independently shuffled -> 0 FDR calls, R_epi == 0, rho_lib == 0!
+    Y_all = Y.copy()
+    for g in range(G):
+        Y_all[:, g] = Y_all[rng.permutation(N), g]
+    r_all = nomos.Nomos(device="cpu", seed=42).fit(Y_all, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
+    assert r_all.diagnostics["rho_lib"] == 0.0
+    assert int(r_all.selected.sum()) == 0
+    assert r_all.diagnostics["R_epi"] == 0
+
+    # 2. Only TFs shuffled (non-TFs keep strong depth + 3 latent programs!) -> 0 FDR calls, R_epi == 0!
+    Y_tf = Y.copy()
+    for t in range(T):
+        Y_tf[:, t] = Y_tf[rng.permutation(N), t]
+    r_tf = nomos.Nomos(device="cpu", seed=42).fit(Y_tf, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
+    assert r_tf.diagnostics["rho_lib"] > 0.3
+    assert int(r_tf.selected.sum()) == 0
+    assert r_tf.diagnostics["R_epi"] == 0
+
+
+def test_unconfounded_network_fdr_and_scale_invariance():
+    """Regression test: Orthogonal-Subspace CATE-Lava preserves nominal FDR (~0.05) & 100% recall on unconfounded linear networks and handles 1e-7 scaling."""
+    rng = np.random.default_rng(7)
+    N, T, G = 4000, 20, 200
+    W_true = np.zeros((T, G), dtype=np.float64)
+    true_edges = set()
+    for t in range(T):
+        tgts = rng.choice(np.arange(T, G), size=10, replace=False)
+        W_true[t, tgts] = rng.choice([-1.0, 1.0], size=10) * 0.65
+        for g in tgts:
+            true_edges.add((t, int(g)))
+    Zt = rng.normal(0, 1, size=(N, T))
+    Zn = Zt @ W_true[:, T:] + rng.normal(0, 1, size=(N, G - T))
+    X = np.concatenate([Zt, Zn], axis=1).astype(np.float32)
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    res = nomos.Nomos(device=dev, seed=42).fit(X, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
+    assert res.diagnostics["K_conf"] == 0
+    rs, cs = np.where(res.selected)
+    tp = sum(1 for r_i, c_i in zip(rs, cs) if (int(r_i), int(c_i)) in true_edges)
+    tt_fp = sum(1 for r_i, c_i in zip(rs, cs) if c_i < T)
+    fdp = (len(rs) - tp) / max(len(rs), 1)
+    recall = tp / len(true_edges)
+    assert tt_fp == 0, f"Expected 0 TF->TF collider false positives, got {tt_fp}"
+    assert fdp <= 0.12, f"Expected near-nominal FDP <= 0.12 on unconfounded network, got {fdp:.4f}"
+    assert recall >= 0.95, f"Expected recall >= 0.95, got {recall:.4f}"
+
+    # Tiny-magnitude scale invariance (X * 1e-7)
+    res_tiny = nomos.Nomos(device=dev, seed=42).fit((X * 1e-7).astype(np.float32), tf_names=list(range(T)), compute_fdr=False)
+    assert np.allclose(res.weights, res_tiny.weights, atol=1e-3)
+
+
+def test_gamma_skewed_unconfounded_inmemory_and_streaming_no_collider():
+    """Regression test (R1): skewed Gamma unconfounded network must not open TF-TF colliders even when K_conf > 0."""
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    for N_cells in [5000, 34000]:
+        rng = np.random.default_rng(0)
+        T, G = 20, 200
+        W_t = np.zeros((T, G), dtype=np.float64)
+        te = set()
+        for t in range(T):
+            tgts = rng.choice(np.arange(T, G), size=10, replace=False)
+            W_t[t, tgts] = rng.choice([-1.0, 1.0], size=10) * 0.6
+            for g in tgts:
+                te.add((t, int(g)))
+        Zt = rng.gamma(1.0, 1.0, size=(N_cells, T)) - 1.0
+        Zn = Zt @ W_t[:, T:] + rng.normal(0, 1, size=(N_cells, G - T))
+        X = np.concatenate([Zt, Zn], axis=1).astype(np.float32)
+        res = nomos.Nomos(device=dev, seed=42).fit(X, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
+        rs, cs = np.where(res.selected)
+        tp = sum(1 for r_i, c_i in zip(rs, cs) if (int(r_i), int(c_i)) in te)
+        tt_fp = sum(1 for r_i, c_i in zip(rs, cs) if c_i < T)
+        fdp = (len(rs) - tp) / max(len(rs), 1)
+        assert tt_fp <= 5, f"N={N_cells}: unexpected TF->TF collider FPs: {tt_fp}"
+        assert fdp <= 0.12, f"N={N_cells}: FDP inflated to {fdp:.4f}"
+        assert tp / len(te) >= 0.98

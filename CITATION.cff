@@ -1,13 +1,16 @@
 cff-version: 1.2.0
-message: "If you use this software in your research, please cite it as below."
-title: "nomos: Causal Gene Regulatory Network Reconstruction and Perturbation Modeling"
-type: software
-version: "1.0.1"
+message: "If you use nomos in your research, please cite this software."
+title: "nomos: Causal Gene Regulatory Network Inference and In-Silico Perturbation for Single-Cell Transcriptomics"
+version: "1.1.0"
 date-released: "2026-12-15"
 license: MIT
-repository-code: "https://github.com/openevidence/nomos"
-url: "https://github.com/openevidence/nomos"
 authors:
   - family-names: Tarashansky
     given-names: Alexander
     affiliation: OpenEvidence
+keywords:
+  - single-cell RNA-seq
+  - gene regulatory networks
+  - causal inference
+  - perturb-seq
+  - in-silico perturbation
