@@ -557,3 +557,51 @@ def test_duplicate_tf_names_are_deduplicated():
     r2 = nomos.Nomos(device="cpu", seed=1).fit(Y, gene_names=genes, tf_names=tfs + [tfs[0], 0], compute_fdr=False)
     assert list(r2.tf_names) == list(r1.tf_names)
     np.testing.assert_allclose(r2.weights, r1.weights)
+
+
+def test_dataframe_prior_aligns_by_name_and_validates_labels():
+    """Labeled DataFrame priors must align by TF row and gene column name, not position."""
+    import pandas as pd
+
+    Y, genes, tfs, _ = _make_synthetic_counts(seed=11)
+    rng = np.random.default_rng(11)
+    T, G = len(tfs), len(genes)
+    P_raw = rng.uniform(0.1, 3.0, size=(T, G)).astype(np.float64)
+    P_df = pd.DataFrame(P_raw, index=tfs, columns=genes)
+
+    # Permute both TF rows and gene columns (e.g., alphabetical export vs unsorted adata.var_names)
+    row_perm = list(rng.permutation(tfs))
+    col_perm = list(rng.permutation(genes))
+    P_perm = P_df.loc[row_perm, col_perm]
+
+    # Superset DataFrame with extra TFs and extra genes
+    P_super = P_perm.copy()
+    P_super["EXTRA_GENE"] = 5.0
+    P_super.loc["EXTRA_TF"] = 2.0
+
+    r_arr = nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_raw, compute_fdr=True)
+    r_df = nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_df, compute_fdr=True)
+    r_perm = nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_perm, compute_fdr=True)
+    r_super = nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_super, compute_fdr=True)
+
+    for res in (r_df, r_perm, r_super):
+        np.testing.assert_allclose(res.weights, r_arr.weights, atol=1e-6)
+        np.testing.assert_array_equal(res.selected, r_arr.selected)
+        np.testing.assert_allclose(res.qvalues, r_arr.qvalues, atol=1e-6)
+
+    # Missing TF row label -> clear ValueError
+    with pytest.raises(ValueError, match="absent from prior index"):
+        nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_df.iloc[:-1, :], compute_fdr=False)
+
+    # Missing gene column label -> clear ValueError
+    with pytest.raises(ValueError, match="absent from prior columns"):
+        nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_df.iloc[:, :-1], compute_fdr=False)
+
+    # Duplicate row or column labels -> clear ValueError
+    P_dup_row = pd.concat([P_df, P_df.iloc[:1, :]], axis=0)
+    with pytest.raises(ValueError, match="duplicate row labels"):
+        nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_dup_row, compute_fdr=False)
+
+    P_dup_col = pd.concat([P_df, P_df.iloc[:, :1]], axis=1)
+    with pytest.raises(ValueError, match="duplicate column labels"):
+        nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_dup_col, compute_fdr=False)

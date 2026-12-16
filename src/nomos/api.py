@@ -124,7 +124,7 @@ class Nomos:
         gene_names: Optional[Sequence[str]] = None,
         layer: Optional[str] = None,
         pseudotime: Optional[Union[str, np.ndarray]] = None,
-        prior: Optional[np.ndarray] = None,
+        prior: Optional[Union[np.ndarray, pd.DataFrame]] = None,
         split_key: Optional[Union[str, np.ndarray]] = None,
         compute_fdr: bool = True,
         fdr_alpha: float = 0.05,
@@ -157,12 +157,50 @@ class Nomos:
                 raise ValueError("None of the supplied tf_names matched the expression matrix genes.")
             tf_idx = np.asarray(tf_idx_list, dtype=int)
 
+        prior_arr = None
         if prior is not None:
-            prior_arr = np.asarray(prior)
-            if prior_arr.shape != (len(tf_idx), G):
-                raise ValueError(
-                    f"prior shape {prior_arr.shape} does not match expected (n_tfs={len(tf_idx)}, n_genes={G})."
-                )
+            if isinstance(prior, pd.DataFrame) or (
+                hasattr(prior, "index") and hasattr(prior, "columns") and hasattr(prior, "iloc")
+            ):
+                row_labels = list(prior.index)
+                col_labels = list(prior.columns)
+                row_map: Dict[object, int] = {}
+                dup_rows = []
+                for i, r in enumerate(row_labels):
+                    if r in row_map:
+                        dup_rows.append(r)
+                    else:
+                        row_map[r] = i
+                if dup_rows:
+                    raise ValueError(f"prior DataFrame contains duplicate row labels, e.g. {dup_rows[:5]}")
+                col_map: Dict[object, int] = {}
+                dup_cols = []
+                for i, c in enumerate(col_labels):
+                    if c in col_map:
+                        dup_cols.append(c)
+                    else:
+                        col_map[c] = i
+                if dup_cols:
+                    raise ValueError(f"prior DataFrame contains duplicate column labels, e.g. {dup_cols[:5]}")
+                missing_rows = [t for t in t_names if t not in row_map]
+                if missing_rows:
+                    raise ValueError(
+                        f"{len(missing_rows)} fitted TF names absent from prior index, e.g. {missing_rows[:5]}"
+                    )
+                missing_cols = [g for g in gnames if g not in col_map]
+                if missing_cols:
+                    raise ValueError(
+                        f"{len(missing_cols)} fitted gene names absent from prior columns, e.g. {missing_cols[:5]}"
+                    )
+                row_idx = [row_map[t] for t in t_names]
+                col_idx = [col_map[g] for g in gnames]
+                prior_arr = np.asarray(prior.iloc[row_idx, col_idx], dtype=np.float64)
+            else:
+                prior_arr = np.asarray(prior)
+                if prior_arr.shape != (len(tf_idx), G):
+                    raise ValueError(
+                        f"prior shape {prior_arr.shape} does not match expected (n_tfs={len(tf_idx)}, n_genes={G})."
+                    )
 
         pt_arr = None
         if pseudotime is not None:
@@ -186,7 +224,7 @@ class Nomos:
             X,
             tf_indices=tf_idx,
             pseudotime=pt_arr,
-            prior_weights=prior,
+            prior_weights=prior_arr,
             split_labels=split_arr,
             compute_fdr=compute_fdr,
             fdr_alpha=fdr_alpha,
@@ -362,7 +400,7 @@ def fit(
     gene_names: Optional[Sequence[str]] = None,
     layer: Optional[str] = None,
     pseudotime: Optional[Union[str, np.ndarray]] = None,
-    prior: Optional[np.ndarray] = None,
+    prior: Optional[Union[np.ndarray, pd.DataFrame]] = None,
     split_key: Optional[Union[str, np.ndarray]] = None,
     compute_fdr: bool = True,
     fdr_alpha: float = 0.05,
