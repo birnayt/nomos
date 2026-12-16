@@ -1,10 +1,9 @@
-"""
-Public AnnData & NumPy API for nomos.
-"""
+"""Public scikit-learn / AnnData API for nomos v1.3.0."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional, Sequence, Union
+from typing import Dict, List, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
@@ -13,151 +12,177 @@ from ._canonical import ensure_sliceable
 from ._solver import fit_nomos_core
 
 
+def _extract_matrix_and_names(
+    data,
+    gene_names: Optional[Sequence[str]] = None,
+    layer: Optional[str] = None,
+):
+    """Accept dense numpy, scipy sparse (CSR/CSC/COO), pandas DataFrame, or AnnData."""
+    if hasattr(data, "X") and hasattr(data, "var_names"):
+        if layer is not None:
+            if not hasattr(data, "layers") or layer not in data.layers:
+                avail = list(data.layers.keys()) if hasattr(data, "layers") else []
+                raise KeyError(f"Layer {layer!r} not found in AnnData.layers (available: {avail}).")
+            X = data.layers[layer]
+        else:
+            X = data.X
+        gnames = list(data.var_names) if gene_names is None else list(gene_names)
+        return ensure_sliceable(X), gnames
+    if isinstance(data, pd.DataFrame):
+        gnames = list(data.columns) if gene_names is None else list(gene_names)
+        return data.to_numpy(dtype=np.float32), gnames
+    X = ensure_sliceable(data)
+    G = X.shape[1]
+    gnames = [f"G{i}" for i in range(G)] if gene_names is None else list(gene_names)
+    return X, gnames
+
+
 @dataclass
 class GRNResult:
-    """Container for fitted global directed GRN, Mirror FDR statistics, cell-state regulons, and diagnostics."""
+    """Container for directed GRN weights, calibrated Mirror e-BH statistics, and state regulons."""
 
-    weights: np.ndarray                 # (T, G) directed TF -> target regulatory weights
-    tf_names: list[str]                 # length T
-    gene_names: list[str]               # length G
-    tf_indices: np.ndarray              # length T indices into gene_names
-    qvalues: Optional[np.ndarray]       # (T, G) Mirror local FDR q-values in [0, 1]
-    evalues: Optional[np.ndarray]       # (T, G) Valid Ren-Barber Mirror e-values (weighted if prior given)
-    selected: Optional[np.ndarray]      # (T, G) boolean e-BH selection mask at fdr_alpha
-    local_weights: list[np.ndarray]     # M* cell-state-specific (T, G) regulatory Jacobians
-    diagnostics: dict[str, Any]         # kappa_shot, K_conf, M_states, R_epi, cyc_snr, time_s
+    weights: np.ndarray
+    tf_names: List[str]
+    gene_names: List[str]
+    qvalues: Optional[np.ndarray] = None
+    evalues: Optional[np.ndarray] = None
+    selected: Optional[np.ndarray] = None
+    state_weights: Optional[List[np.ndarray]] = None
+    diagnostics: Optional[Dict[str, object]] = None
 
-    def regulons(
-        self,
-        fdr: Optional[float] = None,
-        top_k: Optional[int] = None,
-        min_abs_weight: float = 0.0,
-    ) -> pd.DataFrame:
-        """Return tidy directed TF -> target regulon DataFrame sorted by |weight| descending."""
+    def regulons(self, fdr: Optional[float] = 0.05, top_k: Optional[int] = None) -> pd.DataFrame:
+        """Return a tidy directed TF -> Target table sorted by absolute regulatory strength."""
         T, G = self.weights.shape
-        W = self.weights
-        mask = np.abs(W) > min_abs_weight
-        for pos, g_idx in enumerate(self.tf_indices):
-            if 0 <= g_idx < G:
-                mask[pos, g_idx] = False
-        if fdr is not None:
-            if self.qvalues is None:
-                raise ValueError(
-                    "FDR filtering requested (`fdr` is set), but Mirror FDR was not computed "
-                    "(requires compute_fdr=True and >= 20 cells per split half)."
-                )
-            mask &= self.qvalues <= fdr
+        tf_set_idx = {self.gene_names.index(t) if t in self.gene_names else -1 for t in self.tf_names}
+        _ = tf_set_idx
+        rows = []
+        if fdr is not None and self.qvalues is None:
+            raise ValueError(
+                "FDR filtering requested (fdr is not None), but this result was fit with compute_fdr=False "
+                "(or too few cells per split). Pass fdr=None or re-fit with compute_fdr=True."
+            )
+        for ti, tname in enumerate(self.tf_names):
+            for gi, gname in enumerate(self.gene_names):
+                if tname == gname:
+                    continue
+                w = float(self.weights[ti, gi])
+                if w == 0.0:
+                    continue
+                q = float(self.qvalues[ti, gi]) if self.qvalues is not None else np.nan
+                ev = float(self.evalues[ti, gi]) if self.evalues is not None else np.nan
+                sel = bool(self.selected[ti, gi]) if self.selected is not None else False
+                if fdr is not None and self.qvalues is not None and q > fdr:
+                    continue
+                rows.append((tname, gname, w, abs(w), q, ev, sel))
+        df = pd.DataFrame(rows, columns=["tf", "target", "weight", "abs_weight", "qvalue", "evalue", "selected"])
+        if len(df) > 0:
+            df = df.sort_values("abs_weight", ascending=False).reset_index(drop=True)
+            if top_k is not None:
+                df = df.head(int(top_k)).reset_index(drop=True)
+        return df
 
-        rows, cols = np.where(mask)
-        vals = W[rows, cols]
-        order = np.argsort(-np.abs(vals), kind="mergesort")
-        if top_k is not None:
-            order = order[:top_k]
-        rows, cols, vals = rows[order], cols[order], vals[order]
-
-        data = {
-            "tf": [self.tf_names[r] for r in rows],
-            "target": [self.gene_names[c] for c in cols],
-            "weight": vals.astype(np.float32),
-            "abs_weight": np.abs(vals).astype(np.float32),
-            "sign": np.where(vals >= 0, 1, -1).astype(np.int8),
-        }
-        if self.qvalues is not None:
-            data["qvalue"] = self.qvalues[rows, cols].astype(np.float32)
-            data["evalue"] = self.evalues[rows, cols].astype(np.float32)
-        return pd.DataFrame(data)
-
-    def cell_state_regulons(self, state: int) -> pd.DataFrame:
-        """Return the (T x G) directed regulatory matrix for manifold cell state `state`."""
-        W_m = self.local_weights[state]
-        return pd.DataFrame(W_m, index=self.tf_names, columns=self.gene_names)
+    def cell_state_regulons(self, state: int = 0) -> pd.DataFrame:
+        """Return the cell-state-specific regulatory Jacobian matrix for manifold landmark `state`."""
+        if not self.state_weights:
+            raise ValueError("No cell-state regulatory matrices stored.")
+        W_s = self.state_weights[int(state)]
+        return pd.DataFrame(W_s, index=self.tf_names, columns=self.gene_names)
 
     def to_anndata(self, adata, key: str = "nomos") -> None:
-        """Store inferred regulon weights, q-values, e-values, and diagnostics in `adata.uns[key]`."""
+        """Attach inferred global weights, qvalues, evalues, and diagnostics to `adata.uns[key]`."""
         adata.uns[key] = {
             "weights": self.weights,
-            "tf_names": self.tf_names,
-            "gene_names": self.gene_names,
+            "tf_names": list(self.tf_names),
+            "gene_names": list(self.gene_names),
             "qvalues": self.qvalues,
             "evalues": self.evalues,
             "selected": self.selected,
-            "diagnostics": self.diagnostics,
+            "diagnostics": dict(self.diagnostics or {}),
         }
 
 
 class Nomos:
     """
-    Causal Gene Regulatory Network inference and nonlinear in-silico perturbation.
+    Zero-tuning causal Gene Regulatory Network inference and nonlinear in-silico
+    perturbation engine for single-cell transcriptomics.
     """
 
     def __init__(self, device: str = "auto", seed: int = 42, chunk_size: int = 8192):
         self.device = device
         self.seed = int(seed)
         self.chunk_size = int(chunk_size)
-        self._state: Optional[dict[str, Any]] = None
         self.result_: Optional[GRNResult] = None
+        self._internal_: Optional[dict] = None
+        self._tf_indices_: Optional[np.ndarray] = None
+        self._gene_to_idx_: Optional[Dict[str, int]] = None
+        self._A_prop_: Optional[np.ndarray] = None
 
     def fit(
         self,
         data,
-        tf_names: Optional[Sequence[str]] = None,
+        tf_names: Optional[Sequence[Union[str, int]]] = None,
         gene_names: Optional[Sequence[str]] = None,
         layer: Optional[str] = None,
         pseudotime: Optional[Union[str, np.ndarray]] = None,
-        prior: Optional[Union[np.ndarray, pd.DataFrame]] = None,
+        prior: Optional[np.ndarray] = None,
         split_key: Optional[Union[str, np.ndarray]] = None,
         compute_fdr: bool = True,
         fdr_alpha: float = 0.05,
     ) -> GRNResult:
-        """Fit causal GRN, cell-state regulons, Mirror e-BH statistics, and perturbation propagator."""
-        is_adata = hasattr(data, "X") and hasattr(data, "var_names") and hasattr(data, "obs")
-        if is_adata:
-            if layer is not None:
-                if layer not in data.layers:
-                    raise KeyError(f"Layer {layer!r} not found in adata.layers (available: {list(data.layers.keys())}).")
-                X = data.layers[layer]
-            else:
-                X = data.X
-            genes = [str(g) for g in data.var_names]
-            pt_arr = data.obs[pseudotime].to_numpy() if isinstance(pseudotime, str) else pseudotime
-            sp_arr = data.obs[split_key].to_numpy() if isinstance(split_key, str) else split_key
-        else:
-            X = data
-            G = X.shape[1]
-            genes = [str(g) for g in gene_names] if gene_names is not None else [f"G{i}" for i in range(G)]
-            pt_arr = pseudotime
-            sp_arr = split_key
+        """Fit nomos on a cell-by-gene matrix (AnnData, numpy ndarray, scipy sparse, or DataFrame)."""
+        X, gnames = _extract_matrix_and_names(data, gene_names=gene_names, layer=layer)
+        G = len(gnames)
+        gene_to_idx = {g: i for i, g in enumerate(gnames)}
 
-        X = ensure_sliceable(X)
-        g2i = {g: i for i, g in enumerate(genes)}
         if tf_names is None:
-            tf_idx = np.arange(len(genes), dtype=int)
-            tfs = list(genes)
-        elif len(tf_names) > 0 and isinstance(tf_names[0], (int, np.integer)):
-            tf_idx = np.asarray(tf_names, dtype=int)
-            tfs = [genes[i] for i in tf_idx]
+            tf_idx = np.arange(G, dtype=int)
+            t_names = list(gnames)
         else:
-            tf_idx = np.asarray([g2i[str(t)] for t in tf_names if str(t) in g2i], dtype=int)
-            tfs = [genes[i] for i in tf_idx]
+            tf_idx_list, t_names = [], []
+            for t in tf_names:
+                if isinstance(t, (int, np.integer)):
+                    ti = int(t)
+                    if 0 <= ti < G:
+                        tf_idx_list.append(ti)
+                        t_names.append(gnames[ti])
+                elif t in gene_to_idx:
+                    tf_idx_list.append(gene_to_idx[t])
+                    t_names.append(str(t))
+            if not tf_idx_list:
+                raise ValueError("None of the supplied tf_names matched the expression matrix genes.")
+            tf_idx = np.asarray(tf_idx_list, dtype=int)
 
-        if len(tf_idx) == 0:
-            raise ValueError("No candidate transcription factors matched the input gene names.")
-
-        prior_arr = None
         if prior is not None:
-            if isinstance(prior, pd.DataFrame):
-                prior_arr = prior.reindex(index=tfs, columns=genes, fill_value=0.0).to_numpy(dtype=np.float32)
-            else:
-                prior_arr = np.asarray(prior, dtype=np.float32)
-                if prior_arr.shape != (len(tf_idx), len(genes)):
-                    raise ValueError(f"prior array shape {prior_arr.shape} must match (n_tfs={len(tf_idx)}, n_genes={len(genes)}).")
+            prior_arr = np.asarray(prior)
+            if prior_arr.shape != (len(tf_idx), G):
+                raise ValueError(
+                    f"prior shape {prior_arr.shape} does not match expected (n_tfs={len(tf_idx)}, n_genes={G})."
+                )
 
-        core = fit_nomos_core(
+        pt_arr = None
+        if pseudotime is not None:
+            if isinstance(pseudotime, str):
+                if not hasattr(data, "obs") or pseudotime not in data.obs:
+                    raise KeyError(f"Pseudotime column {pseudotime!r} not found in adata.obs.")
+                pt_arr = np.asarray(data.obs[pseudotime], dtype=np.float64)
+            else:
+                pt_arr = np.asarray(pseudotime, dtype=np.float64)
+
+        split_arr = None
+        if split_key is not None:
+            if isinstance(split_key, str):
+                if not hasattr(data, "obs") or split_key not in data.obs:
+                    raise KeyError(f"split_key {split_key!r} not found in adata.obs.")
+                split_arr = np.asarray(data.obs[split_key])
+            else:
+                split_arr = np.asarray(split_key)
+
+        out = fit_nomos_core(
             X,
             tf_indices=tf_idx,
             pseudotime=pt_arr,
-            prior_weights=prior_arr,
-            split_labels=sp_arr,
+            prior_weights=prior,
+            split_labels=split_arr,
             compute_fdr=compute_fdr,
             fdr_alpha=fdr_alpha,
             device=self.device,
@@ -165,142 +190,167 @@ class Nomos:
             chunk_size=self.chunk_size,
         )
 
-        fdr = core["fdr"]
+        fdr = out["fdr"]
         res = GRNResult(
-            weights=core["W"],
-            tf_names=tfs,
-            gene_names=genes,
-            tf_indices=tf_idx,
+            weights=out["W"],
+            tf_names=t_names,
+            gene_names=gnames,
             qvalues=fdr["qvalues"] if fdr is not None else None,
             evalues=fdr["evalues"] if fdr is not None else None,
             selected=fdr["selected"] if fdr is not None else None,
-            local_weights=core["W_local"],
+            state_weights=out["W_local"],
             diagnostics={
-                "kappa_shot": core["kappa_shot"],
-                "rho_lib": core.get("rho_lib", 0.0),
-                "K_conf": core["K_conf"],
-                "M_states": core["M_states"],
-                "R_epi": core["epi_info"]["R_epi"],
-                "epi_r2_val": round(core["epi_info"]["r2_val"], 4),
-                "cyc_snr": core["cyc_snr"],
-                "time_s": round(core["time_s"], 4),
+                "kappa_shot": round(float(out["kappa_shot"]), 4),
+                "rho_lib": float(out["rho_lib"]),
+                "K_conf": int(out["K_conf"]),
+                "M_states": int(out["M_states"]),
+                "R_epi": int(out["epi_info"]["R_epi"]),
+                "gamma_epi": float(out["epi_info"]["gamma_epi"]),
+                "epi_r2_val": float(out["epi_info"]["r2_val"]),
+                "lam_cyc": float(out["lam_cyc"]),
+                "time_s": round(float(out["time_s"]), 4),
             },
         )
-        self._state = core
-        self._state["gene_names"] = genes
-        self._state["tf_names"] = tfs
-        self._state["tf_indices"] = tf_idx
-        self._state["g2i"] = g2i
-        self._prep_propagator()
         self.result_ = res
+        self._internal_ = out
+        self._tf_indices_ = tf_idx
+        self._gene_to_idx_ = gene_to_idx
+        self._A_prop_ = None
         return res
 
-    def _prep_propagator(self) -> None:
-        st = self._state
-        W_pert = st["W_pert"].astype(np.float64)
-        tf_idx = st["tf_indices"]
-        sd = st["sd_log"].astype(np.float64)
-        active_mask = st["active_mask"]
+    def _prep_propagator(self) -> np.ndarray:
+        """
+        Build perturbation propagator with strictly monotone C^infinity spectral contraction
+        on the recurrent TF-TF block ONLY:
+          rho_eff(rho) = tanh(rho) < 1  =>  A_tt *= tanh(rho) / rho
+        Zero non-monotone jump; non-TF target weights are never globally attenuated.
+        """
+        if self._A_prop_ is not None:
+            return self._A_prop_
+        W_p = self._internal_["W_pert"]
+        sd = self._internal_["sd_log"]
+        active = self._internal_["active_mask"]
+        tf_idx = self._tf_indices_
         G = len(sd)
-        T = len(tf_idx)
         A = np.zeros((G, G), dtype=np.float64)
         for pos, src in enumerate(tf_idx):
-            # Guard silent / zero-variance regulators so sd[src] never divides by 1e-6!
-            if not active_mask[src] or sd[src] <= 1e-6:
+            if not active[src] or sd[src] <= 1e-6:
                 continue
-            A[:, src] = np.where(active_mask, W_pert[pos, :] * (sd / sd[src]), 0.0)
+            A[:, src] = W_p[pos, :] * (sd / sd[src])
             A[src, src] = 0.0
-        if T > 0:
-            eig_max = float(np.max(np.abs(np.linalg.eigvals(A[np.ix_(tf_idx, tf_idx)]))))
-            if eig_max >= 0.90:
-                A *= 0.85 / eig_max
-        st["A_prop"] = A
-
-        epi = st["epi_info"]
-        if epi["R_epi"] > 0 and epi["C"] is not None:
-            Z0_tf = st["Z_log_cloud"][:, tf_idx]
-            sa0 = np.tanh(Z0_tf[:, epi["act_t"]]) - epi["mu_th"]
-            st["base_epi"] = (((sa0[:, epi["iu"]] * sa0[:, epi["ju"]]) - epi["mu_p"]) @ epi["proj"]) @ epi["C"]
-        else:
-            st["base_epi"] = None
+        if len(tf_idx) > 0:
+            A_tt = A[np.ix_(tf_idx, tf_idx)]
+            eig_max = float(np.max(np.abs(np.linalg.eigvals(A_tt))))
+            if eig_max > 1e-12:
+                scale_tt = math.tanh(eig_max) / eig_max
+                A[np.ix_(tf_idx, tf_idx)] = A_tt * scale_tt
+        self._A_prop_ = A
+        return A
 
     def simulate_perturbation(
         self,
-        deltas: Mapping[Union[str, int], float],
-        n_steps: int = 5,
+        deltas: Dict[Union[str, int], float],
+        n_steps: Optional[int] = None,
         as_series: bool = True,
     ) -> Union[pd.Series, np.ndarray]:
-        """Simulate single-TF or combinatorial multi-TF perturbation shift in log1p expression space."""
-        if self._state is None:
+        """
+        Predict steady-state transcriptional shift (in log-expression units) under single or
+        combinatorial TF perturbations `deltas = {tf_name_or_idx: delta_log}`.
+        Integrates until steady-state convergence (`max |delta| < 1e-5`, up to 50 steps)
+        when `n_steps is None`, or for exact `n_steps` iterations if specified.
+        """
+        if self._internal_ is None:
             raise RuntimeError("Call fit() before simulate_perturbation().")
-        st = self._state
-        g2i = st["g2i"]
-        G = len(st["gene_names"])
-        A = st["A_prop"]
-        tf_idx = st["tf_indices"]
-        sd = st["sd_log"].astype(np.float64)
-        active_mask = st["active_mask"]
+        A = self._prep_propagator()
+        sd = self._internal_["sd_log"]
+        active = self._internal_["active_mask"]
+        G = len(sd)
 
-        idx_deltas: dict[int, float] = {}
+        idx_deltas = {}
         for k, v in deltas.items():
-            gi = int(k) if isinstance(k, (int, np.integer)) else g2i[str(k)]
+            gi = int(k) if isinstance(k, (int, np.integer)) else self._gene_to_idx_[str(k)]
             idx_deltas[gi] = float(v)
 
         state = np.zeros(G, dtype=np.float64)
         for gi, dv in idx_deltas.items():
             state[gi] = dv
-        for _ in range(n_steps):
-            state = A @ state
+
+        max_iter = 50 if n_steps is None else int(n_steps)
+        for _ in range(max_iter):
+            nxt = A @ state
+            for gi, dv in idx_deltas.items():
+                nxt[gi] = dv
+            diff = float(np.max(np.abs(nxt - state)))
+            state = nxt
+            if n_steps is None and diff < 1e-5:
+                break
+
+        epi = self._internal_["epi_info"]
+        if epi["R_epi"] > 0 and len(idx_deltas) >= 1:
+            Z0_tf = self._internal_["Z_log_cloud"][:, self._tf_indices_].astype(np.float64)
+            tf_map = {int(g): pos for pos, g in enumerate(self._tf_indices_)}
+            Z1_tf = Z0_tf.copy()
+            for gi, dv in idx_deltas.items():
+                if gi in tf_map and active[gi] and sd[gi] > 1e-6:
+                    Z1_tf[:, tf_map[gi]] += dv / float(sd[gi])
+            V_tf = epi["V_tf"].astype(np.float64)
+            mu_th = epi["mu_th"].astype(np.float64)
+            mu_p = epi["mu_p"].astype(np.float64)
+            iu, ju = epi["iu"], epi["ju"]
+            proj, C = epi["proj"].astype(np.float64), epi["C"].astype(np.float64)
+            sa0 = np.tanh(Z0_tf) @ V_tf - mu_th[None, :]
+            sa1 = np.tanh(Z1_tf) @ V_tf - mu_th[None, :]
+            p0 = sa0[:, iu] * sa0[:, ju] - mu_p[None, :]
+            p1 = sa1[:, iu] * sa1[:, ju] - mu_p[None, :]
+            d_epi_z = ((p1 - p0) @ proj) @ C
+            state = state + d_epi_z.mean(axis=0) * sd.astype(np.float64)
             for gi, dv in idx_deltas.items():
                 state[gi] = dv
 
-        epi = st["epi_info"]
-        if epi["R_epi"] > 0 and epi["C"] is not None and st["base_epi"] is not None:
-            Z0_tf = st["Z_log_cloud"][:, tf_idx]
-            sd_tf = np.where(active_mask[tf_idx] & (sd[tf_idx] > 1e-6), sd[tf_idx], 1.0)
-            dz_tf = np.where(active_mask[tf_idx] & (sd[tf_idx] > 1e-6), state[tf_idx] / sd_tf, 0.0)
-            Z_p = Z0_tf + dz_tf[None, :]
-            sa_p = np.tanh(Z_p[:, epi["act_t"]]) - epi["mu_th"]
-            d_epi = ((((sa_p[:, epi["iu"]] * sa_p[:, epi["ju"]]) - epi["mu_p"]) @ epi["proj"]) @ epi["C"] - st["base_epi"]).mean(axis=0) * sd
-            state = state + np.where(active_mask, d_epi, 0.0)
-            for gi, dv in idx_deltas.items():
-                state[gi] = dv
-
-        out = state.astype(np.float32)
         if as_series:
-            return pd.Series(out, index=st["gene_names"], name="predicted_delta")
-        return out
+            return pd.Series(state.astype(np.float32), index=self.result_.gene_names, name="predicted_shift")
+        return state.astype(np.float32)
 
     def cell_activity(self, data, layer: Optional[str] = None) -> pd.DataFrame:
-        """Compute continuous per-cell TF regulatory activity scores (cells x TFs) in fit canonical space."""
-        if self._state is None or self.result_ is None:
+        """Compute per-cell TF regulatory activity scores (cells x TFs) from inferred regulons."""
+        if self._internal_ is None:
             raise RuntimeError("Call fit() before cell_activity().")
-        is_adata = hasattr(data, "X") and hasattr(data, "var_names")
-        if is_adata:
-            if layer is not None:
-                if layer not in data.layers:
-                    raise KeyError(f"Layer {layer!r} not found in adata.layers.")
-                X = data.layers[layer]
-            else:
-                X = data.X
-        else:
-            X = data
-        X = ensure_sliceable(X)
+        X, _ = _extract_matrix_and_names(data, gene_names=self.result_.gene_names, layer=layer)
+        transform = self._internal_["transform"]
+        W = self.result_.weights
+        W_norm = W / np.maximum(np.linalg.norm(W, axis=1, keepdims=True), 1e-8)
         N = X.shape[0]
-        tf_names = self.result_.tf_names
-        W = self.result_.weights.astype(np.float32)
-        norms = np.maximum(np.linalg.norm(W, axis=1, keepdims=True), 1e-6)
-        W_unit = W / norms
-        tr = self._state["transform"]
-        act = np.empty((N, len(tf_names)), dtype=np.float32)
+        act = np.empty((N, W.shape[0]), dtype=np.float32)
         for s0 in range(0, N, self.chunk_size):
             s1 = min(s0 + self.chunk_size, N)
-            zc, _ = tr.transform_chunk(X, s0, s1, apply_copula=True)
-            act[s0:s1] = zc @ W_unit.T
-        idx = list(data.obs_names) if is_adata else np.arange(N)
-        return pd.DataFrame(act, index=idx, columns=tf_names)
+            Zb, _ = transform.transform_chunk(X, s0, s1, apply_copula=True, return_pert=False)
+            act[s0:s1] = Zb @ W_norm.T
+        obs_names = list(data.obs_names) if hasattr(data, "obs_names") else None
+        return pd.DataFrame(act, index=obs_names, columns=self.result_.tf_names)
 
 
-def fit(data, **kwargs) -> GRNResult:
-    """Convenience functional entry point: `nomos.fit(adata, tf_names=...)`."""
-    return Nomos().fit(data, **kwargs)
+def fit(
+    data,
+    tf_names: Optional[Sequence[Union[str, int]]] = None,
+    gene_names: Optional[Sequence[str]] = None,
+    layer: Optional[str] = None,
+    pseudotime: Optional[Union[str, np.ndarray]] = None,
+    prior: Optional[np.ndarray] = None,
+    split_key: Optional[Union[str, np.ndarray]] = None,
+    compute_fdr: bool = True,
+    fdr_alpha: float = 0.05,
+    device: str = "auto",
+    seed: int = 42,
+) -> GRNResult:
+    """Convenience one-line entry point wrapping `Nomos(...).fit(...)`."""
+    return Nomos(device=device, seed=seed).fit(
+        data,
+        tf_names=tf_names,
+        gene_names=gene_names,
+        layer=layer,
+        pseudotime=pseudotime,
+        prior=prior,
+        split_key=split_key,
+        compute_fdr=compute_fdr,
+        fdr_alpha=fdr_alpha,
+    )

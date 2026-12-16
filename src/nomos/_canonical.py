@@ -1,17 +1,10 @@
 """
-Canonicalization primitives for nomos v1.2.0.
+Canonical data transformations, spectral operators, robust regression, and
+valid Mirror e-BH inference for nomos v1.3.0.
 
-- Continuous count-vs-continuous shot-noise indicator kappa_shot in [0, 1]
-- Collider-free Empirical-Bayes exposure normalization for count data:
-  1. Disjoint non-TF exposure pool (leave-gene-out for pool genes)
-  2. 50/50 gene-split shared sequencing-depth reliability rho_lib in [0, 1]
-  3. Per-gene 3-sigma James-Stein positive-part exposure elasticity js_b
-  4. Unified collider-free log-rate + Analytic Pearson Residuals (Lause et al. 2021) +
-     physical log1p(CP10K) target scale for EIV-deattenuated perturbation elasticities
-- Blom / mid-rank normal-score Gaussian copula with relative scale invariance down to 1e-12
-- Gavish-Donoho (2014) Marchenko-Pastur Lava spectral whitening
-- Wang-Zhao-Hastie-Owen (2017) CATE-RR (Huber-initialized Tukey Biweight IRLS) deconfounding
-- Dai et al. (2023) / Ren & Barber (2024) valid Mirror e-values + Wang & Ramdas (2022) Weighted e-BH
+All transformations are smooth and continuous across count and continuous regimes,
+operate identically at any sample size N via bounded-memory chunked passes, and
+contain zero hard regime cliffs or non-robust fallback rescues.
 """
 from __future__ import annotations
 
@@ -25,7 +18,7 @@ from scipy import stats
 
 
 def ensure_sliceable(X):
-    """Convert COO or unsupported sparse formats to CSR for safe O(1) row slicing."""
+    """Convert COO or unsupported sparse formats to CSR for safe row slicing."""
     if sp.issparse(X) and not (sp.isspmatrix_csr(X) or sp.isspmatrix_csc(X)):
         return X.tocsr()
     return X
@@ -38,48 +31,52 @@ def _get_chunk_dense(X, start: int, end: int, dtype=np.float64) -> np.ndarray:
     return np.asarray(blk, dtype=dtype)
 
 
-def detect_shot_noise_kappa(X, sample_cells: int = 8192) -> float:
-    """Dimensionless shot-noise indicator kappa_shot in [0, 1]."""
+def detect_shot_noise_kappa(X, chunk_size: int = 8192) -> float:
+    """
+    Smooth lattice count-ness weight kappa in [0, 1] computed across all entries:
+      - Returns 0.0 if any entry is strictly negative (log/z-score domain).
+      - Otherwise returns max(0, E[min(x, 1)^2 * cos(2*pi*x)])^2 over all x > 0.
+    Evaluates to 1.0 identically on nonnegative integer counts, 0.0 on tiny scaled
+    floats, and varies C^1-continuously with zero cliff at 0.5.
+    """
     X = ensure_sliceable(X)
     N, G = X.shape
     if N == 0 or G == 0:
         return 0.0
-    if N > sample_cells:
-        idx = np.linspace(0, N - 1, sample_cells, dtype=int)
-        blk = X[idx]
-        arr = blk.toarray().astype(np.float64) if sp.issparse(blk) else np.asarray(blk, dtype=np.float64)
+    cos_sum = 0.0
+    nz_count = 0
+    if sp.issparse(X):
+        d = X.data
+        if d.size > 0:
+            if not np.all(np.isfinite(d)):
+                raise ValueError("Input expression matrix contains NaN or Inf values.")
+            if float(np.min(d)) < 0.0:
+                return 0.0
+            nz = d[d > 0.0].astype(np.float64, copy=False)
+            if nz.size > 0:
+                amp = np.minimum(nz, 1.0)
+                cos_sum = float(np.sum((amp * amp) * np.cos(2.0 * np.pi * nz)))
+                nz_count = int(nz.size)
     else:
-        arr = X.toarray().astype(np.float64) if sp.issparse(X) else np.asarray(X, dtype=np.float64)
-
-    if not np.all(np.isfinite(arr)):
-        raise ValueError("Input expression matrix contains NaN or Inf values.")
-    if np.min(arr) < -1e-6:
+        for s in range(0, N, chunk_size):
+            e = min(s + chunk_size, N)
+            blk = _get_chunk_dense(X, s, e, dtype=np.float64)
+            if not np.all(np.isfinite(blk)):
+                raise ValueError("Input expression matrix contains NaN or Inf values.")
+            if float(np.min(blk)) < 0.0:
+                return 0.0
+            nz = blk[blk > 0.0]
+            if nz.size > 0:
+                amp = np.minimum(nz, 1.0)
+                cos_sum += float(np.sum((amp * amp) * np.cos(2.0 * np.pi * nz)))
+                nz_count += int(nz.size)
+    if nz_count == 0:
         return 0.0
-    nz = arr[arr > 0]
-    if nz.size == 0:
-        return 0.0
-    if nz.size > 200_000:
-        stride = max(1, nz.size // 200_000)
-        nz = nz[::stride]
-
-    lat = float(np.mean(np.cos(2.0 * np.pi * nz)))
-    lat_sq = max(0.0, lat) ** 2
-    if lat_sq < 0.05:
-        return 0.0
-
-    means = arr.mean(axis=0)
-    vars_ = arr.var(axis=0)
-    low = (means > 1e-4) & (means < 2.0)
-    if np.any(low):
-        fano_med = float(np.median(vars_[low] / np.maximum(means[low], 1e-12)))
-    else:
-        pos = means > 1e-4
-        fano_med = float(np.median(vars_[pos] / np.maximum(means[pos], 1e-12))) if np.any(pos) else 0.0
-    return float(np.clip(lat_sq * min(1.0, max(0.0, fano_med)), 0.0, 1.0))
-
+    lat = max(0.0, cos_sum / float(nz_count))
+    return float(min(1.0, lat * lat))
 
 def gavish_donoho_omega(beta: float) -> float:
-    """Gavish & Donoho (2014) cubic approximation omega(beta) for unknown-noise MP hard threshold."""
+    """Gavish & Donoho (2014) cubic approximation omega(beta) for unknown-noise MP threshold."""
     b = float(np.clip(beta, 1e-6, 1.0))
     return 0.56 * (b ** 3) - 0.95 * (b ** 2) + 1.82 * b + 1.43
 
@@ -98,42 +95,35 @@ def gavish_donoho_rank(S: np.ndarray, m: int, n: int) -> tuple[int, float]:
     return k_star, float(tau)
 
 
-def copula_normal_score(X_np: np.ndarray, active_mask: Optional[np.ndarray] = None) -> np.ndarray:
-    """Blom / van der Waerden normal-score Gaussian copula per gene; keeps inactive genes at 0.0."""
-    N, G = X_np.shape
-    out = np.zeros((N, G), dtype=np.float32)
-    for g in range(G):
-        if active_mask is not None and not active_mask[g]:
-            continue
-        col = X_np[:, g]
-        if float(np.std(col)) <= 0.0:
-            continue
-        r = stats.rankdata(col, method="average")
-        u = np.clip((r - 0.375) / (N + 0.25), 1e-6, 1.0 - 1e-6)
-        out[:, g] = stats.norm.ppf(u)
-    return out
+class UnifiedCopulaMapper:
+    """
+    Single normal-score Gaussian copula mapper used uniformly at every sample size N.
+    Computes exact mid-rank Blom normal scores when N <= max_knots and smoothly
+    interpolates empirical quantiles via sorted knots above max_knots.
+    """
 
-
-class StreamingCopulaMapper:
-    """Mid-rank empirical quantile normal-score mapper matching scipy.stats.rankdata(method='average')."""
-
-    def __init__(self, max_knots: int = 4096):
+    def __init__(self, max_knots: int = 8192):
         self.max_knots = max_knots
         self.q_x: Optional[np.ndarray] = None
         self.n_ref: int = 0
         self.active_mask: Optional[np.ndarray] = None
 
-    def fit(self, X_ref: np.ndarray, active_mask: np.ndarray) -> "StreamingCopulaMapper":
-        N, _ = X_ref.shape
+    def fit_from_matrix(self, X, active_mask: np.ndarray, mean_raw: np.ndarray, std_raw: np.ndarray) -> "UnifiedCopulaMapper":
+        X = ensure_sliceable(X)
+        N, G = X.shape
         K = min(self.max_knots, N)
         idx = np.linspace(0, N - 1, K, dtype=int)
-        self.q_x = np.sort(X_ref[idx].astype(np.float32), axis=0)
+        blk = X[idx]
+        arr = blk.toarray().astype(np.float64) if sp.issparse(blk) else np.asarray(blk, dtype=np.float64)
+        act = active_mask[None, :]
+        z = np.where(act, (arr - mean_raw[None, :]) / np.where(active_mask, std_raw, 1.0)[None, :], 0.0).astype(np.float32)
+        self.q_x = np.sort(z, axis=0)
         self.n_ref = K
         self.active_mask = active_mask.copy()
         return self
 
-    def transform(self, X_chunk: np.ndarray) -> np.ndarray:
-        N, G = X_chunk.shape
+    def transform(self, Z_raw: np.ndarray) -> np.ndarray:
+        N, G = Z_raw.shape
         out = np.zeros((N, G), dtype=np.float32)
         K = float(self.n_ref)
         for g in range(G):
@@ -142,7 +132,7 @@ class StreamingCopulaMapper:
             qx = self.q_x[:, g]
             if qx[-1] <= qx[0]:
                 continue
-            col = X_chunk[:, g]
+            col = Z_raw[:, g]
             lo = np.searchsorted(qx, col, side="left")
             hi = np.searchsorted(qx, col, side="right")
             mid_rank = 0.5 * (lo + hi) + 0.5
@@ -153,14 +143,15 @@ class StreamingCopulaMapper:
 
 class StreamingCanonicalTransform:
     """
-    Collider-free bounded-memory count-to-continuous transformation.
-    Produces:
-      - Z_canon: collider-free log-rate (counts) or Gaussian copula (continuous)
-      - Z_pr: collider-free Analytic Pearson Residuals (counts; equals Z_canon on continuous)
-      - Z_cp: physical standardized log1p(CP10K) (counts; equals Z_canon on continuous)
+    Smooth, continuous, single-code-path count-to-continuous transformation:
+      Z_canon    = kappa * Z_count + (1 - kappa) * Z_copula
+      Z_pert_in  = kappa * Z_PR    + (1 - kappa) * Z_canon
+      Z_pert_out = kappa * Z_CP    + (1 - kappa) * Z_canon
+    where kappa in [0, 1] is the smooth lattice count-ness weight.
+    Operates identically across all sample sizes N via chunked passes.
     """
 
-    def __init__(self, chunk_size: int = 16384, seed: int = 42):
+    def __init__(self, chunk_size: int = 8192, seed: int = 42):
         self.chunk_size = chunk_size
         self.seed = seed
         self.n_cells: int = 0
@@ -173,16 +164,18 @@ class StreamingCanonicalTransform:
         self.js_b: Optional[np.ndarray] = None
         self.mu_pr: Optional[np.ndarray] = None
         self.inv_th_pr: Optional[np.ndarray] = None
-        self.mean_z: Optional[np.ndarray] = None
-        self.std_z: Optional[np.ndarray] = None
+        self.mean_raw: Optional[np.ndarray] = None
+        self.std_raw: Optional[np.ndarray] = None
+        self.mean_cnt: Optional[np.ndarray] = None
+        self.std_cnt: Optional[np.ndarray] = None
         self.mean_pr: Optional[np.ndarray] = None
         self.std_pr: Optional[np.ndarray] = None
         self.mean_cp: Optional[np.ndarray] = None
         self.std_cp: Optional[np.ndarray] = None
         self.std_log: Optional[np.ndarray] = None
-        self.copula_mapper: Optional[StreamingCopulaMapper] = None
+        self.copula_mapper: Optional[UnifiedCopulaMapper] = None
 
-    def _chunk_ell_eff(self, blk: np.ndarray, lp: Optional[np.ndarray] = None) -> np.ndarray:
+    def _chunk_ell_eff_np(self, blk: np.ndarray, lp: Optional[np.ndarray] = None) -> np.ndarray:
         if self.rho_lib <= 0.0:
             return np.ones_like(blk, dtype=np.float64)
         if lp is None:
@@ -195,74 +188,86 @@ class StreamingCanonicalTransform:
         X = ensure_sliceable(X)
         N, G = X.shape
         self.n_cells = N
-        self.kappa_shot = detect_shot_noise_kappa(X)
+        self.kappa_shot = detect_shot_noise_kappa(X, chunk_size=self.chunk_size)
 
-        use_gpu = (device is not None and device.type == "cuda" and N > 16384)
+        use_gpu = (device is not None and device.type == "cuda")
         if use_gpu:
             cs_t = torch.zeros(G, dtype=torch.float64, device=device)
             cq_t = torch.zeros(G, dtype=torch.float64, device=device)
             for s in range(0, N, self.chunk_size):
                 e = min(s + self.chunk_size, N)
                 bt = torch.from_numpy(_get_chunk_dense(X, s, e, dtype=np.float32)).to(device)
-                if not bool(torch.isfinite(bt).all().item()):
-                    raise ValueError("Input expression matrix contains NaN or Inf values.")
                 cs_t += bt.double().sum(dim=0)
                 cq_t += (bt.double() ** 2).sum(dim=0)
                 del bt
-            col_sum = cs_t.cpu().numpy(); col_sq = cq_t.cpu().numpy()
+            col_sum = cs_t.cpu().numpy()
+            col_sq = cq_t.cpu().numpy()
         else:
             col_sum = np.zeros(G, dtype=np.float64)
             col_sq = np.zeros(G, dtype=np.float64)
             for s in range(0, N, self.chunk_size):
                 e = min(s + self.chunk_size, N)
-                blk = _get_chunk_dense(X, s, e)
-                if not np.all(np.isfinite(blk)):
-                    raise ValueError("Input expression matrix contains NaN or Inf values.")
+                blk = _get_chunk_dense(X, s, e, dtype=np.float64)
                 col_sum += blk.sum(axis=0)
                 col_sq += (blk ** 2).sum(axis=0)
 
         raw_mean = col_sum / float(N)
         raw_var = np.maximum(col_sq / float(N) - raw_mean ** 2, 0.0)
         raw_std = np.sqrt(raw_var)
-        global_scale = max(float(np.max(raw_std)), 1e-30)
-        self.active_mask = raw_std > (1e-8 * global_scale)
+        max_std = float(np.max(raw_std)) if raw_std.size > 0 else 0.0
+        self.active_mask = (raw_std > (1e-8 * max_std)) if max_std > 1e-12 else np.zeros(G, dtype=bool)
+        self.mean_raw = np.where(self.active_mask, raw_mean, 0.0)
+        self.std_raw = np.where(self.active_mask, raw_std, 1.0)
 
-        if self.kappa_shot > 0.5:
+        # Fit continuous copula mapper whenever continuous weight (1 - kappa) > 0
+        if self.kappa_shot < 1.0:
+            self.copula_mapper = UnifiedCopulaMapper().fit_from_matrix(X, self.active_mask, self.mean_raw, self.std_raw)
+
+        # Fit smooth count-space exposure & Pearson residual statistics whenever kappa > 0
+        if self.kappa_shot > 0.0:
             self.active_mask &= col_sum > 0.0
             act_idx = np.where(self.active_mask)[0]
             non_tf_mask = np.ones(G, dtype=bool)
             if tf_indices is not None:
                 non_tf_mask[np.asarray(tf_indices, dtype=int)] = False
             ntf_act = np.where(self.active_mask & non_tf_mask)[0]
-            exp_pool = ntf_act if len(ntf_act) >= 20 else act_idx
+            # Strictly disjoint non-TF exposure pool whenever non-TF active genes exist
+            exp_pool = ntf_act if len(ntf_act) > 0 else act_idx
             self.pool_mask = np.zeros(G, dtype=bool)
             self.pool_mask[exp_pool] = True
 
-            rng = np.random.default_rng(self.seed)
+            # Deterministic variance-rank odd/even split (seed-independent!) for smooth rho_lib
             self.rho_lib = 0.0
             libs_pool_all = np.empty(N, dtype=np.float64)
-            if len(exp_pool) >= 4:
-                pg = rng.permutation(exp_pool)
-                half = len(pg) // 2
-                gA, gB = pg[:half], pg[half : 2 * half]
+            if len(exp_pool) >= 2:
+                order_pool = exp_pool[np.argsort(raw_var[exp_pool])]
+                gA, gB = order_pool[0::2], order_pool[1::2]
                 lA_all = np.empty(N, dtype=np.float64)
                 lB_all = np.empty(N, dtype=np.float64)
-                for s in range(0, N, self.chunk_size):
-                    e = min(s + self.chunk_size, N)
-                    blk = _get_chunk_dense(X, s, e)
-                    libs_pool_all[s:e] = np.maximum(blk[:, exp_pool].sum(axis=1), 1.0)
-                    lA_all[s:e] = np.log1p(blk[:, gA].sum(axis=1))
-                    lB_all[s:e] = np.log1p(blk[:, gB].sum(axis=1))
+                if sp.issparse(X):
+                    m_pool = np.zeros(G, dtype=np.float64); m_pool[exp_pool] = 1.0
+                    m_A = np.zeros(G, dtype=np.float64); m_A[gA] = 1.0
+                    m_B = np.zeros(G, dtype=np.float64); m_B[gB] = 1.0
+                    libs_pool_all[:] = np.maximum(np.asarray(X @ m_pool).ravel(), 1.0)
+                    lA_all[:] = np.log1p(np.maximum(np.asarray(X @ m_A).ravel(), 0.0))
+                    lB_all[:] = np.log1p(np.maximum(np.asarray(X @ m_B).ravel(), 0.0))
+                else:
+                    for s in range(0, N, self.chunk_size):
+                        e = min(s + self.chunk_size, N)
+                        blk = _get_chunk_dense(X, s, e, dtype=np.float64)
+                        libs_pool_all[s:e] = np.maximum(blk[:, exp_pool].sum(axis=1), 1.0)
+                        lA_all[s:e] = np.log1p(blk[:, gA].sum(axis=1))
+                        lB_all[s:e] = np.log1p(blk[:, gB].sum(axis=1))
                 if float(np.std(lA_all)) > 1e-8 and float(np.std(lB_all)) > 1e-8:
-                    self.rho_lib = float(np.clip(np.corrcoef(lA_all, lB_all)[0, 1], 0.0, 1.0))
+                    r_raw = float(np.corrcoef(lA_all, lB_all)[0, 1])
+                    # Smooth continuous soft-threshold at 3*SE = 3/sqrt(N) (zero jump at threshold!)
+                    # Smooth unbiased positive-part shrinkage: max(0, r^2 - 9/N) / r (continuous at r=3/sqrt(N), unbiased for real r!)
+                    self.rho_lib = float(np.clip(max(0.0, r_raw * r_raw - 9.0 / max(N, 1)) / max(r_raw, 1e-8), 0.0, 1.0)) if r_raw > 0.0 else 0.0
             else:
                 for s in range(0, N, self.chunk_size):
                     e = min(s + self.chunk_size, N)
-                    blk = _get_chunk_dense(X, s, e)
+                    blk = _get_chunk_dense(X, s, e, dtype=np.float64)
                     libs_pool_all[s:e] = np.maximum(blk[:, exp_pool].sum(axis=1), 1.0) if len(exp_pool) > 0 else 1.0
-
-            if self.rho_lib < 3.0 / math.sqrt(max(N, 1)):
-                self.rho_lib = 0.0
 
             med_pool = max(float(np.median(libs_pool_all)), 1.0)
             self.scale_c = 1e4 / med_pool
@@ -287,10 +292,11 @@ class StreamingCanonicalTransform:
                         bt = torch.from_numpy(_get_chunk_dense(X, s, e, dtype=np.float32)).to(device)
                         lpt = torch.from_numpy(libs_pool_all[s:e, None].astype(np.float32)).to(device)
                         lgo = torch.clamp(lpt - bt * pm_t[None, :], min=1.0)
-                        eg = torch.exp(float(self.rho_lib) * (torch.log(lgo) - ml_t[None, :]))
-                        eg64 = eg.double()
-                        se_t += eg64.sum(dim=0); se2_t += (eg64 ** 2).sum(dim=0); sye_t += (bt.double() * eg64).sum(dim=0)
-                        del bt, lpt, lgo, eg, eg64
+                        eg64 = torch.exp(float(self.rho_lib) * (torch.log(lgo) - ml_t[None, :])).double()
+                        se_t += eg64.sum(dim=0)
+                        se2_t += (eg64 ** 2).sum(dim=0)
+                        sye_t += (bt.double() * eg64).sum(dim=0)
+                        del bt, lpt, lgo, eg64
                     sum_e, sum_e2, sum_ye = se_t.cpu().numpy(), se2_t.cpu().numpy(), sye_t.cpu().numpy()
                 else:
                     sum_e = np.zeros(G, dtype=np.float64)
@@ -298,31 +304,33 @@ class StreamingCanonicalTransform:
                     sum_ye = np.zeros(G, dtype=np.float64)
                     for s in range(0, N, self.chunk_size):
                         e = min(s + self.chunk_size, N)
-                        blk = _get_chunk_dense(X, s, e)
+                        blk = _get_chunk_dense(X, s, e, dtype=np.float64)
                         lp = libs_pool_all[s:e, None]
                         lgo = np.maximum(lp - blk * self.pool_mask[None, :], 1.0)
                         ell_g = np.exp(self.rho_lib * (np.log(lgo) - self.med_log_lgo[None, :]))
                         sum_e += ell_g.sum(axis=0)
                         sum_e2 += (ell_g ** 2).sum(axis=0)
                         sum_ye += (blk * ell_g).sum(axis=0)
+
                 ell_mu = sum_e / float(N)
-                y_mu = raw_mean
                 ell_var = np.maximum(sum_e2 - float(N) * (ell_mu ** 2), 0.0)
-                cov_ye = sum_ye - float(N) * y_mu * ell_mu
+                cov_ye = sum_ye - float(N) * raw_mean * ell_mu
                 b_raw = np.where(ell_var > 1e-8, np.maximum(cov_ye / np.maximum(ell_var, 1e-8), 0.0), 0.0)
-                y_var_tot = np.maximum(col_sq - float(N) * (y_mu ** 2), 0.0)
+                y_var_tot = np.maximum(col_sq - float(N) * (raw_mean ** 2), 0.0)
                 rss_e = np.maximum(y_var_tot - 2.0 * b_raw * cov_ye + (b_raw ** 2) * ell_var, 1e-12)
                 se_b = np.sqrt((rss_e / max(N - 2, 1)) / np.maximum(ell_var, 1e-8))
                 t_b = np.where((ell_var > 1e-8) & (se_b > 1e-12), b_raw / np.maximum(se_b, 1e-12), 0.0)
-                self.js_b = np.where(t_b > 3.0, np.clip(1.0 - 9.0 / np.maximum(t_b ** 2, 1e-12), 0.0, 1.0), 0.0)
+                # Continuous empirical-Bayes positive-part shrinkage (smooth at t_b = 3)
+                self.js_b = np.clip(1.0 - 9.0 / np.maximum(t_b ** 2, 1e-12), 0.0, 1.0)
             else:
                 self.med_log_lgo = np.zeros(G, dtype=np.float64)
                 self.js_b = np.zeros(G, dtype=np.float64)
 
-            # Pass 3: collider-free log-rate stats, physical CP10K stats, and PR dispersion stats in one pass!
             if use_gpu:
-                sz_t = torch.zeros(G, dtype=torch.float64, device=device); sz2_t = torch.zeros(G, dtype=torch.float64, device=device)
-                scp_t = torch.zeros(G, dtype=torch.float64, device=device); scp2_t = torch.zeros(G, dtype=torch.float64, device=device)
+                sz_t = torch.zeros(G, dtype=torch.float64, device=device)
+                sz2_t = torch.zeros(G, dtype=torch.float64, device=device)
+                scp_t = torch.zeros(G, dtype=torch.float64, device=device)
+                scp2_t = torch.zeros(G, dtype=torch.float64, device=device)
                 syoe_t = torch.zeros(G, dtype=torch.float64, device=device)
                 pm_t = torch.tensor(self.pool_mask, dtype=torch.float32, device=device)
                 ml_t = torch.tensor(self.med_log_lgo, dtype=torch.float32, device=device)
@@ -340,11 +348,13 @@ class StreamingCanonicalTransform:
                     else:
                         xl = torch.log1p(bt * float(self.scale_c)).double()
                         syoe_t += bt.double().sum(dim=0)
-                    sz_t += xl.sum(dim=0); sz2_t += (xl ** 2).sum(dim=0)
+                    sz_t += xl.sum(dim=0)
+                    sz2_t += (xl ** 2).sum(dim=0)
                     del xl
                     lf = torch.clamp(bt.sum(dim=1, keepdim=True), min=1.0)
                     xcp = torch.log1p(bt * (1e4 / lf)).double()
-                    scp_t += xcp.sum(dim=0); scp2_t += (xcp ** 2).sum(dim=0)
+                    scp_t += xcp.sum(dim=0)
+                    scp2_t += (xcp ** 2).sum(dim=0)
                     del bt, lf, xcp
                 sum_z, sum_z2 = sz_t.cpu().numpy(), sz2_t.cpu().numpy()
                 sum_cp, sum_cp2 = scp_t.cpu().numpy(), scp2_t.cpu().numpy()
@@ -355,8 +365,8 @@ class StreamingCanonicalTransform:
                 sum_y_over_e = np.zeros(G, dtype=np.float64)
                 for s in range(0, N, self.chunk_size):
                     e = min(s + self.chunk_size, N)
-                    blk = _get_chunk_dense(X, s, e)
-                    ell_eff = self._chunk_ell_eff(blk, libs_pool_all[s:e, None])
+                    blk = _get_chunk_dense(X, s, e, dtype=np.float64)
+                    ell_eff = self._chunk_ell_eff_np(blk, libs_pool_all[s:e, None])
                     x_log = np.log1p(blk * (self.scale_c / np.maximum(ell_eff, 1e-4)))
                     libs_full = np.maximum(blk.sum(axis=1, keepdims=True), 1.0)
                     x_cp = np.log1p(blk * (1e4 / libs_full))
@@ -364,42 +374,96 @@ class StreamingCanonicalTransform:
                     sum_cp += x_cp.sum(axis=0); sum_cp2 += (x_cp ** 2).sum(axis=0)
                     sum_y_over_e += (blk / np.maximum(ell_eff, 1e-4)).sum(axis=0)
 
-            self.mean_z = np.where(self.active_mask, sum_z / float(N), 0.0)
-            std_raw = np.sqrt(np.maximum(sum_z2 / float(N) - self.mean_z ** 2, 0.0))
+            self.mean_cnt = np.where(self.active_mask, sum_z / float(N), 0.0)
+            std_cnt_raw = np.sqrt(np.maximum(sum_z2 / float(N) - self.mean_cnt ** 2, 0.0))
             self.mean_cp = np.where(self.active_mask, sum_cp / float(N), 0.0)
             std_cp_raw = np.sqrt(np.maximum(sum_cp2 / float(N) - self.mean_cp ** 2, 0.0))
-            self.active_mask &= (std_raw > 1e-8) & (std_cp_raw > 1e-8)
-            self.std_z = np.where(self.active_mask, std_raw, 1.0)
+            self.active_mask &= (std_cnt_raw > 1e-8) & (std_cp_raw > 1e-8)
+            self.std_cnt = np.where(self.active_mask, std_cnt_raw, 1.0)
             self.std_cp = np.where(self.active_mask, std_cp_raw, 0.0)
-            self.std_log = self.std_cp.copy()
 
-            # Compute Analytic Pearson Residual dispersion (using reference sample up to 16,384 cells for O(1) cost)
             self.mu_pr = np.where(self.active_mask, np.maximum(sum_y_over_e / float(N), 1e-8), 1.0)
-            n_ref = min(N, 16384)
-            ref_idx = np.linspace(0, N - 1, n_ref, dtype=int)
-            blk_ref = X[ref_idx]
-            blk_ref = blk_ref.toarray().astype(np.float64) if sp.issparse(blk_ref) else np.asarray(blk_ref, dtype=np.float64)
-            ell_ref = self._chunk_ell_eff(blk_ref)
-            mu_mat = ell_ref * self.mu_pr[None, :]
-            excess = np.mean((blk_ref - mu_mat) ** 2 - mu_mat, axis=0)
-            self.inv_th_pr = np.clip(excess / np.maximum(np.mean(mu_mat ** 2, axis=0), 1e-12), 1e-4, 20.0)
-            pr_ref = np.where(
-                self.active_mask[None, :],
-                (blk_ref - mu_mat) / np.sqrt(np.maximum(mu_mat + self.inv_th_pr[None, :] * (mu_mat ** 2), 1e-12)),
+            clip_v = math.sqrt(float(N))
+            if use_gpu:
+                ex_t = torch.zeros(G, dtype=torch.float64, device=device)
+                m2_t = torch.zeros(G, dtype=torch.float64, device=device)
+                mu_pr_t = torch.tensor(self.mu_pr, dtype=torch.float32, device=device)
+                pm_t = torch.tensor(self.pool_mask, dtype=torch.float32, device=device)
+                ml_t = torch.tensor(self.med_log_lgo, dtype=torch.float32, device=device)
+                jb_t = torch.tensor(self.js_b, dtype=torch.float32, device=device)
+                for s in range(0, N, self.chunk_size):
+                    e = min(s + self.chunk_size, N)
+                    bt = torch.from_numpy(_get_chunk_dense(X, s, e, dtype=np.float32)).to(device)
+                    if self.rho_lib > 0.0:
+                        lpt = torch.from_numpy(libs_pool_all[s:e, None].astype(np.float32)).to(device)
+                        lgo = torch.clamp(lpt - bt * pm_t[None, :], min=1.0)
+                        ee = 1.0 + jb_t[None, :] * (torch.exp(float(self.rho_lib) * (torch.log(lgo) - ml_t[None, :])) - 1.0)
+                        mm = ee * mu_pr_t[None, :]
+                        del lpt, lgo, ee
+                    else:
+                        mm = mu_pr_t[None, :].expand_as(bt)
+                    diff_b = (bt - mm).double()
+                    ex_t += (diff_b * diff_b - mm.double()).sum(dim=0)
+                    m2_t += (mm.double() ** 2).sum(dim=0)
+                    del bt, mm, diff_b
+                self.inv_th_pr = np.clip(ex_t.cpu().numpy() / np.maximum(m2_t.cpu().numpy(), 1e-12), 1e-4, 20.0)
+                ith_t = torch.tensor(self.inv_th_pr, dtype=torch.float32, device=device)
+                act_gpu = torch.tensor(self.active_mask, dtype=torch.bool, device=device)
+                ps_t = torch.zeros(G, dtype=torch.float64, device=device)
+                pq_t = torch.zeros(G, dtype=torch.float64, device=device)
+                for s in range(0, N, self.chunk_size):
+                    e = min(s + self.chunk_size, N)
+                    bt = torch.from_numpy(_get_chunk_dense(X, s, e, dtype=np.float32)).to(device)
+                    if self.rho_lib > 0.0:
+                        lpt = torch.from_numpy(libs_pool_all[s:e, None].astype(np.float32)).to(device)
+                        lgo = torch.clamp(lpt - bt * pm_t[None, :], min=1.0)
+                        ee = 1.0 + jb_t[None, :] * (torch.exp(float(self.rho_lib) * (torch.log(lgo) - ml_t[None, :])) - 1.0)
+                        mm = ee * mu_pr_t[None, :]
+                        del lpt, lgo, ee
+                    else:
+                        mm = mu_pr_t[None, :].expand_as(bt)
+                    pr_b = torch.where(act_gpu[None, :], (bt - mm) / torch.sqrt(torch.clamp(mm + ith_t[None, :] * (mm ** 2), min=1e-12)), torch.zeros_like(bt))
+                    pr_b = torch.clamp(pr_b, -clip_v, clip_v).double()
+                    ps_t += pr_b.sum(dim=0)
+                    pq_t += (pr_b ** 2).sum(dim=0)
+                    del bt, mm, pr_b
+                pr_sum, pr_sq = ps_t.cpu().numpy(), pq_t.cpu().numpy()
+            else:
+                ex_sum = np.zeros(G, dtype=np.float64)
+                m2_sum = np.zeros(G, dtype=np.float64)
+                for s in range(0, N, self.chunk_size):
+                    e = min(s + self.chunk_size, N)
+                    blk = _get_chunk_dense(X, s, e, dtype=np.float64)
+                    ell_eff = self._chunk_ell_eff_np(blk, libs_pool_all[s:e, None])
+                    mu_mat = ell_eff * self.mu_pr[None, :]
+                    ex_sum += ((blk - mu_mat) ** 2 - mu_mat).sum(axis=0)
+                    m2_sum += (mu_mat ** 2).sum(axis=0)
+                self.inv_th_pr = np.clip(ex_sum / np.maximum(m2_sum, 1e-12), 1e-4, 20.0)
+                pr_sum = np.zeros(G, dtype=np.float64)
+                pr_sq = np.zeros(G, dtype=np.float64)
+                for s in range(0, N, self.chunk_size):
+                    e = min(s + self.chunk_size, N)
+                    blk = _get_chunk_dense(X, s, e, dtype=np.float64)
+                    ell_eff = self._chunk_ell_eff_np(blk, libs_pool_all[s:e, None])
+                    mu_mat = ell_eff * self.mu_pr[None, :]
+                    pr = np.where(self.active_mask[None, :], (blk - mu_mat) / np.sqrt(np.maximum(mu_mat + self.inv_th_pr[None, :] * (mu_mat ** 2), 1e-12)), 0.0)
+                    pr = np.clip(pr, -clip_v, clip_v)
+                    pr_sum += pr.sum(axis=0)
+                    pr_sq += (pr ** 2).sum(axis=0)
+            self.mean_pr = np.where(self.active_mask, pr_sum / float(N), 0.0)
+            sd_pr = np.sqrt(np.maximum(pr_sq / float(N) - self.mean_pr ** 2, 0.0))
+            self.std_pr = np.where(self.active_mask & (sd_pr > 1e-8), sd_pr, 1.0)
+            # Smooth continuous std_log interpolating CP10K std (kappa=1) and raw std (kappa=0)
+            self.std_log = np.where(
+                self.active_mask,
+                self.kappa_shot * self.std_cp + (1.0 - self.kappa_shot) * raw_std,
                 0.0,
             )
-            clip_v = math.sqrt(float(N))
-            pr_ref = np.clip(pr_ref, -clip_v, clip_v)
-            self.mean_pr = np.where(self.active_mask, pr_ref.mean(axis=0), 0.0)
-            sd_pr = np.std(pr_ref - self.mean_pr[None, :], axis=0)
-            self.std_pr = np.where(self.active_mask & (sd_pr > 1e-8), sd_pr, 1.0)
         else:
-            self.mean_z = np.where(self.active_mask, raw_mean, 0.0)
-            std_raw = np.sqrt(raw_var)
-            self.active_mask &= std_raw > (1e-8 * global_scale)
-            self.std_z = np.where(self.active_mask, std_raw, 1.0)
-            self.mean_cp = self.mean_z.copy()
-            self.std_cp = np.where(self.active_mask, std_raw, 0.0)
+            self.mean_cnt = self.mean_raw.copy()
+            self.std_cnt = self.std_raw.copy()
+            self.mean_cp = self.mean_raw.copy()
+            self.std_cp = np.where(self.active_mask, raw_std, 0.0)
             self.std_log = self.std_cp.copy()
         return self
 
@@ -407,12 +471,13 @@ class StreamingCanonicalTransform:
         if getattr(self, "_t_dev", None) == dev:
             return
         self._t_dev = dev
-        self._t_act = torch.tensor(self.active_mask, dtype=torch.bool, device=dev)
-        self._t_mean_z = torch.tensor(self.mean_z, dtype=torch.float32, device=dev)
-        self._t_inv_std_z = torch.tensor(np.where(self.active_mask, 1.0 / np.maximum(self.std_z, 1e-12), 0.0), dtype=torch.float32, device=dev)
-        self._t_mean_cp = torch.tensor(self.mean_cp, dtype=torch.float32, device=dev)
-        self._t_inv_std_cp = torch.tensor(np.where(self.active_mask, 1.0 / np.maximum(self.std_cp, 1e-12), 0.0), dtype=torch.float32, device=dev)
-        if self.kappa_shot > 0.5:
+        self._t_mean_raw = torch.tensor(self.mean_raw, dtype=torch.float32, device=dev)
+        self._t_inv_std_raw = torch.tensor(np.where(self.active_mask, 1.0 / np.maximum(self.std_raw, 1e-12), 0.0), dtype=torch.float32, device=dev)
+        if self.kappa_shot > 0.0:
+            self._t_mean_cnt = torch.tensor(self.mean_cnt, dtype=torch.float32, device=dev)
+            self._t_inv_std_cnt = torch.tensor(np.where(self.active_mask, 1.0 / np.maximum(self.std_cnt, 1e-12), 0.0), dtype=torch.float32, device=dev)
+            self._t_mean_cp = torch.tensor(self.mean_cp, dtype=torch.float32, device=dev)
+            self._t_inv_std_cp = torch.tensor(np.where(self.active_mask, 1.0 / np.maximum(self.std_cp, 1e-12), 0.0), dtype=torch.float32, device=dev)
             self._t_pool = torch.tensor(self.pool_mask, dtype=torch.float32, device=dev)
             self._t_med_lgo = torch.tensor(self.med_log_lgo, dtype=torch.float32, device=dev)
             self._t_js_b = torch.tensor(self.js_b, dtype=torch.float32, device=dev)
@@ -421,174 +486,155 @@ class StreamingCanonicalTransform:
             self._t_mean_pr = torch.tensor(self.mean_pr, dtype=torch.float32, device=dev)
             self._t_inv_std_pr = torch.tensor(np.where(self.active_mask, 1.0 / np.maximum(self.std_pr, 1e-12), 0.0), dtype=torch.float32, device=dev)
 
+    def transform_chunk(
+        self,
+        X,
+        start: int,
+        end: int,
+        apply_copula: bool = True,
+        return_pert: bool = False,
+    ):
+        """
+        Smooth continuous NumPy chunk transform:
+          Z_canon    = kappa * Z_count + (1 - kappa) * Z_copula
+          Z_pert_in  = kappa * Z_PR    + (1 - kappa) * Z_canon
+          Z_pert_out = kappa * Z_CP    + (1 - kappa) * Z_canon
+        """
+        X = ensure_sliceable(X)
+        blk = _get_chunk_dense(X, start, end, dtype=np.float64)
+        act = self.active_mask[None, :]
+        k = self.kappa_shot
+
+        z_cnt = np.zeros_like(blk, dtype=np.float32)
+        z_cp = None
+        z_pr = None
+        if k > 0.0:
+            ell_eff = self._chunk_ell_eff_np(blk)
+            x_log = np.log1p(blk * (self.scale_c / np.maximum(ell_eff, 1e-4)))
+            z_cnt = np.where(act, (x_log - self.mean_cnt[None, :]) / self.std_cnt[None, :], 0.0).astype(np.float32)
+            if return_pert:
+                libs_full = np.maximum(blk.sum(axis=1, keepdims=True), 1.0)
+                x_cp = np.log1p(blk * (1e4 / libs_full))
+                sd_cp_s = np.where(self.active_mask, self.std_cp, 1.0)[None, :]
+                z_cp = np.where(act, (x_cp - self.mean_cp[None, :]) / sd_cp_s, 0.0).astype(np.float32)
+                mu_mat = ell_eff * self.mu_pr[None, :]
+                pr = np.where(act, (blk - mu_mat) / np.sqrt(np.maximum(mu_mat + self.inv_th_pr[None, :] * (mu_mat ** 2), 1e-12)), 0.0)
+                clip_v = math.sqrt(float(max(self.n_cells, 1)))
+                pr = np.clip(pr, -clip_v, clip_v)
+                z_pr = np.where(act, (pr - self.mean_pr[None, :]) / self.std_pr[None, :], 0.0).astype(np.float32)
+
+        if k < 1.0:
+            z_raw = np.where(act, (blk - self.mean_raw[None, :]) / self.std_raw[None, :], 0.0).astype(np.float32)
+            z_cont = self.copula_mapper.transform(z_raw) if (apply_copula and self.copula_mapper is not None) else z_raw
+            z_canon = (k * z_cnt + (1.0 - k) * z_cont).astype(np.float32) if k > 0.0 else z_cont
+        else:
+            z_canon = z_cnt
+
+        if not return_pert:
+            return z_canon, z_canon
+        if k >= 1.0:
+            return z_canon, z_pr, z_cp
+        if k <= 0.0:
+            return z_canon, z_canon, z_canon
+        z_pin = (k * z_pr + (1.0 - k) * z_canon).astype(np.float32)
+        z_pout = (k * z_cp + (1.0 - k) * z_canon).astype(np.float32)
+        return z_canon, z_pin, z_pout
+
     def transform_chunk_torch(
         self,
         X,
         start: int,
         end: int,
         dev: torch.device,
-        apply_copula: bool = False,
-        return_pr: bool = False,
+        apply_copula: bool = True,
+        return_pert: bool = False,
         tf_t: Optional[torch.Tensor] = None,
     ):
-        """GPU-native single-copy chunk transform (10x faster & lower peak VRAM for streaming N > 32,768)."""
-        if self.kappa_shot <= 0.5 or (apply_copula and self.kappa_shot < 0.999):
-            out_cpu = self.transform_chunk(X, start, end, apply_copula=apply_copula, return_pr=return_pr)
-            if return_pr:
-                z_s, z_c, z_p = (torch.from_numpy(a).to(dev) for a in out_cpu)
-                return (z_s, z_c, z_p[:, tf_t] if tf_t is not None else z_p)
-            return torch.from_numpy(out_cpu[0]).to(dev)
+        """
+        GPU-accelerated equivalent of transform_chunk computing the exact same continuous law.
+        When kappa == 1.0 (pure integer counts), executes 100% on GPU with zero CPU copula work.
+        """
+        k = self.kappa_shot
+        if k < 1.0:
+            out = self.transform_chunk(X, start, end, apply_copula=apply_copula, return_pert=return_pert)
+            if return_pert:
+                zc, zpin, zpout = (torch.from_numpy(a).to(dev) for a in out)
+                return zc, (zpin[:, tf_t] if tf_t is not None else zpin), zpout
+            return torch.from_numpy(out[0]).to(dev)
+
         self._ensure_torch_params(dev)
         X = ensure_sliceable(X)
-        blk_np = _get_chunk_dense(X, start, end, dtype=np.float32)
-        blk = torch.from_numpy(blk_np).to(dev, non_blocking=False)
-        if self.kappa_shot > 0.5:
-            if self.rho_lib > 0.0:
-                lp = torch.clamp((blk * self._t_pool[None, :]).sum(dim=1, keepdim=True), min=1.0)
-                lgo = torch.clamp(lp - blk * self._t_pool[None, :], min=1.0)
-                ell_g = torch.exp(float(self.rho_lib) * (torch.log(lgo) - self._t_med_lgo[None, :]))
-                ell_eff = 1.0 + self._t_js_b[None, :] * (ell_g - 1.0)
-                del lgo, ell_g
-            else:
-                ell_eff = None
-
-            if ell_eff is not None:
-                x_log = torch.log1p(blk * (float(self.scale_c) / torch.clamp(ell_eff, min=1e-4)))
-            else:
-                x_log = torch.log1p(blk * float(self.scale_c))
-            z_std = (x_log - self._t_mean_z[None, :]) * self._t_inv_std_z[None, :]
-            del x_log
-
-            if return_pr:
-                libs_full = torch.clamp(blk.sum(dim=1, keepdim=True), min=1.0)
-                z_cp = (torch.log1p(blk * (1e4 / libs_full)) - self._t_mean_cp[None, :]) * self._t_inv_std_cp[None, :]
-                if tf_t is not None:
-                    blk_tf = blk[:, tf_t]
-                    mu_mat = (ell_eff[:, tf_t] * self._t_mu_pr[None, tf_t]) if (ell_eff is not None) else self._t_mu_pr[None, tf_t].expand_as(blk_tf)
-                    pr = (blk_tf - mu_mat) / torch.sqrt(torch.clamp(mu_mat + self._t_inv_th[None, tf_t] * (mu_mat ** 2), min=1e-12))
-                    clip_v = math.sqrt(float(max(self.n_cells, 1)))
-                    z_pr = (torch.clamp(pr, -clip_v, clip_v) - self._t_mean_pr[None, tf_t]) * self._t_inv_std_pr[None, tf_t]
-                    del blk_tf
-                else:
-                    mu_mat = (ell_eff * self._t_mu_pr[None, :]) if (ell_eff is not None) else self._t_mu_pr[None, :].expand_as(blk)
-                    pr = (blk - mu_mat) / torch.sqrt(torch.clamp(mu_mat + self._t_inv_th[None, :] * (mu_mat ** 2), min=1e-12))
-                    clip_v = math.sqrt(float(max(self.n_cells, 1)))
-                    z_pr = (torch.clamp(pr, -clip_v, clip_v) - self._t_mean_pr[None, :]) * self._t_inv_std_pr[None, :]
-                del libs_full, mu_mat, pr
-            else:
-                z_cp, z_pr = None, None
-            del ell_eff, blk
+        blk = torch.from_numpy(_get_chunk_dense(X, start, end, dtype=np.float32)).to(dev)
+        if self.rho_lib > 0.0:
+            lp = torch.clamp((blk * self._t_pool[None, :]).sum(dim=1, keepdim=True), min=1.0)
+            lgo = torch.clamp(lp - blk * self._t_pool[None, :], min=1.0)
+            ell_eff = 1.0 + self._t_js_b[None, :] * (torch.exp(float(self.rho_lib) * (torch.log(lgo) - self._t_med_lgo[None, :])) - 1.0)
+            del lp, lgo
+            x_log = torch.log1p(blk * (float(self.scale_c) / torch.clamp(ell_eff, min=1e-4)))
         else:
-            del blk
-            out_cpu = self.transform_chunk(X, start, end, apply_copula=apply_copula, return_pr=return_pr)
-            if return_pr:
-                z_s, z_c, z_p = (torch.from_numpy(a).to(dev) for a in out_cpu)
-                return (z_s, z_c, z_p[:, tf_t] if tf_t is not None else z_p)
-            return torch.from_numpy(out_cpu[0]).to(dev)
-        if return_pr:
-            return z_std, z_cp, z_pr
-        return z_std
+            ell_eff = None
+            x_log = torch.log1p(blk * float(self.scale_c))
+        z_canon = (x_log - self._t_mean_cnt[None, :]) * self._t_inv_std_cnt[None, :]
+        del x_log
 
-    def transform_chunk(
-        self,
-        X,
-        start: int,
-        end: int,
-        apply_copula: bool = False,
-        return_pr: bool = False,
-    ):
-        """
-        Return (Z_canon [B, G], Z_cp [B, G]) — or (Z_canon, Z_cp, Z_pr) if return_pr=True —
-        as float32 arrays with inactive columns set to exact 0.0.
-        """
-        X = ensure_sliceable(X)
-        blk = _get_chunk_dense(X, start, end)
-        act = self.active_mask[None, :]
-        if self.kappa_shot > 0.5:
-            ell_eff = self._chunk_ell_eff(blk)
-            x_log = np.log1p(blk * (self.scale_c / np.maximum(ell_eff, 1e-4)))
-            z_std = np.where(act, (x_log - self.mean_z[None, :]) / self.std_z[None, :], 0.0)
-            libs_full = np.maximum(blk.sum(axis=1, keepdims=True), 1.0)
-            x_cp = np.log1p(blk * (1e4 / libs_full))
-            sd_cp_s = np.where(self.active_mask, self.std_cp, 1.0)[None, :]
-            z_cp = np.where(act, (x_cp - self.mean_cp[None, :]) / sd_cp_s, 0.0)
-            if return_pr:
-                mu_mat = ell_eff * self.mu_pr[None, :]
-                pr = np.where(
-                    act,
-                    (blk - mu_mat) / np.sqrt(np.maximum(mu_mat + self.inv_th_pr[None, :] * (mu_mat ** 2), 1e-12)),
-                    0.0,
-                )
-                clip_v = math.sqrt(float(max(self.n_cells, 1)))
-                pr = np.clip(pr, -clip_v, clip_v)
-                z_pr = np.where(act, (pr - self.mean_pr[None, :]) / self.std_pr[None, :], 0.0).astype(np.float32)
+        if not return_pert:
+            del blk, ell_eff
+            return z_canon
+
+        libs_full = torch.clamp(blk.sum(dim=1, keepdim=True), min=1.0)
+        z_cp = (torch.log1p(blk * (1e4 / libs_full)) - self._t_mean_cp[None, :]) * self._t_inv_std_cp[None, :]
+        del libs_full
+        clip_v = math.sqrt(float(max(self.n_cells, 1)))
+        if tf_t is not None:
+            blk_tf = blk[:, tf_t]
+            mu_mat = (ell_eff[:, tf_t] * self._t_mu_pr[None, tf_t]) if (ell_eff is not None) else self._t_mu_pr[None, tf_t].expand_as(blk_tf)
+            pr = (blk_tf - mu_mat) / torch.sqrt(torch.clamp(mu_mat + self._t_inv_th[None, tf_t] * (mu_mat ** 2), min=1e-12))
+            z_pr = (torch.clamp(pr, -clip_v, clip_v) - self._t_mean_pr[None, tf_t]) * self._t_inv_std_pr[None, tf_t]
+            del blk_tf
         else:
-            z_std = np.where(act, (blk - self.mean_z[None, :]) / self.std_z[None, :], 0.0)
-            z_cp = z_std
-            z_pr = z_std.astype(np.float32) if return_pr else None
-
-        z_std = z_std.astype(np.float32)
-        if apply_copula and self.kappa_shot < 0.999 and self.copula_mapper is not None:
-            z_cop = self.copula_mapper.transform(z_std)
-            z_std = (self.kappa_shot * z_std + (1.0 - self.kappa_shot) * z_cop).astype(np.float32)
-        if return_pr:
-            return z_std, z_cp.astype(np.float32), z_pr
-        return z_std, z_cp.astype(np.float32)
+            mu_mat = (ell_eff * self._t_mu_pr[None, :]) if (ell_eff is not None) else self._t_mu_pr[None, :].expand_as(blk)
+            pr = (blk - mu_mat) / torch.sqrt(torch.clamp(mu_mat + self._t_inv_th[None, :] * (mu_mat ** 2), min=1e-12))
+            z_pr = (torch.clamp(pr, -clip_v, clip_v) - self._t_mean_pr[None, :]) * self._t_inv_std_pr[None, :]
+        del blk, ell_eff, mu_mat, pr
+        return z_canon, z_pr, z_cp
 
 
-def lava_spectral_trim_operator(Z_ntf: torch.Tensor) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], int]:
-    """Gavish-Donoho / Cevid-Buhlmann-Meinshausen soft Lava spectral whitening on non-TF genes."""
-    N, Gn = Z_ntf.shape
-    U, S, _ = torch.linalg.svd(Z_ntf, full_matrices=False)
-    k_star, tau = gavish_donoho_rank(S.detach().cpu().numpy(), N, Gn)
-    if k_star == 0 or k_star >= min(N, Gn) - 1:
-        return None, None, 0
-    U_k = U[:, :k_star]
-    S_k = S[:k_star]
-    shrink = torch.clamp(1.0 - float(tau) / torch.clamp(S_k, min=1e-8), min=0.0, max=0.999)
-    return U_k, shrink, k_star
-
-
-def apply_spectral_trim(M: torch.Tensor, U_k: Optional[torch.Tensor], shrink: Optional[torch.Tensor]) -> torch.Tensor:
-    if U_k is None or shrink is None:
-        return M
-    return M - U_k @ (shrink[:, None] * (U_k.T @ M))
-
-
-def tukey_irls_batched(V: torch.Tensor, Y: torch.Tensor, n_huber: int = 8, n_tukey: int = 7) -> torch.Tensor:
+def huber_cauchy_irls_batched(V: torch.Tensor, Y: torch.Tensor, max_iter: int = 50, tol: float = 1e-4) -> torch.Tensor:
     """
-    Batched Huber-initialized Tukey Biweight IRLS (Wang-Zhao-Hastie-Owen CATE-RR, 2017):
-    Regresses each row of Y (T, Gn) on V (Gn, K) with zero outlier pull from sparse true targets!
-    Standard textbook efficiency constants: Huber 1.345, Tukey Biweight 4.685 (95% Gaussian efficiency).
+    Batched Huber-warm-started Cauchy IRLS (Wang-Zhao-Hastie-Owen CATE-RR):
+      - Iterations 0..4: convex Huber weights w(u) = min(1, 1.345 / |u|) for stable initialization.
+      - Iterations 5..max_iter-1: smooth redescending Cauchy weights w(u) = 1 / (1 + (u / 2.385)^2).
+    Weights remain strictly positive in (0, 1] everywhere (zero weight collapse, zero OLS fallback),
+    stopping on parameter convergence (max |Delta Omega| < tol) after the Cauchy phase starts.
     """
     T, Gn = Y.shape
     K = V.shape[1]
     if K == 0:
         return torch.zeros((T, 0), dtype=Y.dtype, device=Y.device)
-    eye_K = 1e-6 * torch.eye(K, device=Y.device, dtype=Y.dtype)
-    VtV = V.T @ V + eye_K
-    Omega = torch.linalg.solve(VtV, (V.T @ Y.T)).T  # (T, K)
+    eye_K = 1e-5 * torch.eye(K, device=Y.device, dtype=Y.dtype)
+    Omega = torch.linalg.solve(V.T @ V + eye_K, (V.T @ Y.T)).T
     eye_b = eye_K.unsqueeze(0)
+    V_exp = V.unsqueeze(0).expand(T, -1, -1)
 
-    total_it = n_huber + n_tukey
-    for it in range(total_it):
+    for it in range(max_iter):
+        Omega_prev = Omega
         resid = Y - Omega @ V.T
         med = torch.median(resid, dim=1, keepdim=True).values
         mad = torch.median(torch.abs(resid - med), dim=1, keepdim=True).values * 1.4826
         scale = torch.clamp(mad, min=1e-6)
-        if it >= n_huber:
-            u = torch.abs(resid) / (4.685 * scale)
-            w = torch.where(u < 1.0, (1.0 - u ** 2) ** 2, torch.zeros_like(u))
-            w = torch.where(w.sum(dim=1, keepdim=True) < max(K + 2, 5), torch.ones_like(w), w)
-        else:
+        if it < 5:
             u = torch.abs(resid) / (1.345 * scale)
             w = torch.where(u <= 1.0, torch.ones_like(u), 1.0 / torch.clamp(u, min=1e-6))
-        Vw = V.unsqueeze(0) * w.unsqueeze(2)  # (T, Gn, K)
-        A = torch.bmm(Vw.transpose(1, 2), V.unsqueeze(0).expand(T, -1, -1)) + eye_b
+        else:
+            u = resid / (2.385 * scale)
+            w = 1.0 / (1.0 + u * u)
+        Vw = V.unsqueeze(0) * w.unsqueeze(2)
+        A = torch.bmm(Vw.transpose(1, 2), V_exp) + eye_b
         b = torch.bmm(Vw.transpose(1, 2), Y.unsqueeze(2))
         Omega = torch.linalg.solve(A, b).squeeze(2)
+        if it >= 5 and float(torch.max(torch.abs(Omega - Omega_prev)).item()) < tol:
+            break
     return Omega
-
 
 def mirror_fdr_ebh(
     W1: np.ndarray,
@@ -598,8 +644,8 @@ def mirror_fdr_ebh(
     alpha: float = 0.05,
 ) -> dict:
     """
-    Exact Dai et al. (2023) / Ren & Barber (2024) Mirror Statistics + valid Mirror e-values
-    and exact Wang & Ramdas (2022) Weighted e-BH selection.
+    Dai et al. (2023) / Ren & Barber (2024) Mirror Statistics + valid Mirror e-values
+    and Wang & Ramdas (2022) Weighted e-BH selection.
     """
     T, G = W1.shape
     M = np.sign(W1 * W2) * np.sqrt(np.abs(W1 * W2))
@@ -640,8 +686,7 @@ def mirror_fdr_ebh(
 
     e_valid = np.zeros_like(flat_M, dtype=np.float64)
     if np.isfinite(tau_alpha) and m_tot > 0:
-        e_val_const = float(m_tot) / (1.0 + n_neg_at_tau)
-        e_valid[flat_M >= tau_alpha] = e_val_const
+        e_valid[flat_M >= tau_alpha] = float(m_tot) / (1.0 + n_neg_at_tau)
 
     if prior_weights is not None:
         pw = np.maximum(np.asarray(prior_weights, dtype=np.float64), 0.0)
@@ -660,8 +705,7 @@ def mirror_fdr_ebh(
         thresh = float(m_tot) / (alpha * ranks)
         passing = np.where(e_sorted >= thresh)[0]
         if passing.size > 0:
-            k_star = int(passing[-1]) + 1
-            sel_valid[order[:k_star]] = True
+            sel_valid[order[: int(passing[-1]) + 1]] = True
 
     e_mat = np.zeros((T, G), dtype=np.float64)
     e_mat[valid_mask] = e_weighted

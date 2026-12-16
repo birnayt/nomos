@@ -1,26 +1,24 @@
 """
-Core causal GRN inference and nonlinear perturbation solver for nomos v1.2.0.
+Unified single-code-path causal GRN inference and nonlinear perturbation solver
+for nomos v1.3.0.
 
-Unified canonical architecture:
-1. Collider-Free Canonical State:
-   - Counts (kappa_shot > 0.5): disjoint non-TF exposure pool, gene-split reliability rho_lib,
-     James-Stein exposure elasticity js_b -> collider-free log-rate + Analytic Pearson Residuals.
-   - Continuous (kappa_shot <= 0.5): Blom / mid-rank normal-score Gaussian copula.
-2. Non-TF-Anchored Soft Lava Spectral Whitening for structural GRN recovery.
-3. Multi-Scale Cell-State Local Manifold Jacobians (batched leave-self-out GCV Ridge +
-   smooth James-Stein Tipping SBL-ARD + data-driven local weight w_loc = 0.5 * math.sqrt(max(mean_pi, 0.0)) +
-   James-Stein pi_g^2 sign stabilization).
-4. Sarle (5/9) Bimodality-Gated Self-Stopping Cyclic Non-Gaussian Flow on up to top-200 active TFs.
-5. Optional Multi-Window Distributional Weak-Form Trajectory Flux when pseudotime is supplied.
-6. EIV-Deattenuated Analytic-Pearson -> log1p(CP10K) Cyclic Perturbation Rollout + Centered Non-TF
-   Leak-Free 2-Fold CV Gavish-Donoho Rank-R* Bilinear Epistasis Head.
-7. Exact Wang-Zhao-Hastie-Owen (2017) CATE-RR (Huber-initialized Tukey Biweight IRLS) Split-Half
-   Mirror e-Values (Ren & Barber 2024) + Wang & Ramdas (2022) Weighted e-BH.
+Every sample size N runs the same chunked-Gram mathematical estimator:
+1. Smooth continuous count-to-continuous canonical state (kappa in [0, 1]).
+2. Exact full-N non-TF Lava spectral whitening from the (G x G) centered Gram matrix.
+3. Coherent global structural GRN via batched leave-self-out GCV Ridge and converged
+   Empirical-Bayes SBL-ARD, plus k-means cell-state regulons stored in state_weights.
+4. Unconditional full-TF cyclic non-Gaussian flow weighted continuously by out-of-sample
+   Vuong (1989) directional likelihood-ratio evidence, Jacobian stability, and asymmetry.
+5. Optional affine-invariant weak-form trajectory ODE drift weighted by GCV predictive R^2.
+6. Centered perturbation elasticities + continuous 3-SE James-Stein 2-fold CV Sym^2
+   epistasis head over the active TF subspace.
+7. Exact full-N Schur-complement CATE-RR (Huber-initialized Cauchy IRLS) split-half Mirror e-BH.
 """
 from __future__ import annotations
 
 import math
 import time
+import warnings
 from typing import Optional
 
 import numpy as np
@@ -29,14 +27,10 @@ import torch.nn.functional as F
 
 from ._canonical import (
     StreamingCanonicalTransform,
-    StreamingCopulaMapper,
-    apply_spectral_trim,
-    copula_normal_score,
+    huber_cauchy_irls_batched,
     ensure_sliceable,
     gavish_donoho_rank,
-    lava_spectral_trim_operator,
     mirror_fdr_ebh,
-    tukey_irls_batched,
 )
 
 
@@ -49,6 +43,7 @@ def _gcv_ridge_tf_batch(
     W: torch.Tensor,
     best_rss: torch.Tensor,
     best_alpha: torch.Tensor,
+    best_gcv: torch.Tensor,
 ) -> None:
     """Batched vectorized leave-self-out GCV Ridge for all TF targets simultaneously."""
     T, G = XtY.shape
@@ -60,6 +55,7 @@ def _gcv_ridge_tf_batch(
         for pos_i, g_idx in valid_pairs:
             W[pos_i, g_idx] = 0.0
             best_rss[g_idx] = Y_norm2[g_idx]
+            best_gcv[g_idx] = Y_norm2[g_idx]
         return
 
     log_grid = torch.logspace(-2.5, 3.0, 24, device=dev)
@@ -99,13 +95,15 @@ def _gcv_ridge_tf_batch(
         shrink2 = (a_exp / (s2_exp + a_exp + 1e-12)) ** 2
         rss_all = perp[:, None] + (shrink2 * UtY2[:, None, :]).sum(dim=2)
         df_all = (s2_exp / (s2_exp + a_exp + 1e-12)).sum(dim=2)
-        denom = torch.clamp(1.0 - df_all / max(n_eff, 2.0), min=0.05) ** 2
-        gcv_all = rss_all / denom
+        # Smooth exact GCV denominator (only candidates with df < n_eff are valid)
+        gap = torch.clamp(1.0 - df_all / max(n_eff, 2.0), min=1e-3)
+        gcv_all = rss_all / (gap ** 2)
 
         best_k = torch.argmin(gcv_all, dim=1)
         ar_b = torch.arange(B, device=dev)
         a_best = alphas[ar_b, best_k]
         rss_best = torch.clamp(rss_all[ar_b, best_k], min=0.0)
+        gcv_best = torch.clamp(gcv_all[ar_b, best_k], min=0.0)
 
         w_batch = torch.bmm(V, (VtXy / (s2 + a_best[:, None] + 1e-12)).unsqueeze(-1)).squeeze(-1)
         for bi, (pos_i, g_idx) in enumerate(sub_pairs):
@@ -113,6 +111,7 @@ def _gcv_ridge_tf_batch(
             W[pos_i, g_idx] = 0.0
             best_rss[g_idx] = rss_best[bi]
             best_alpha[g_idx] = a_best[bi]
+            best_gcv[g_idx] = gcv_best[bi]
 
 
 def gcv_ridge_from_suffstats(
@@ -146,47 +145,48 @@ def gcv_ridge_from_suffstats(
         shrink2 = (a / (s2 + a)) ** 2
         rss = perp_norm2 + (shrink2[:, None] * UtY2).sum(dim=0)
         df_eff = (s2 / (s2 + a)).sum()
-        denom = torch.clamp(1.0 - df_eff / max(n_eff, 2.0), min=0.05) ** 2
-        gcv = rss / denom
+        gap = torch.clamp(1.0 - df_eff / max(n_eff, 2.0), min=1e-3)
+        gcv = rss / (gap ** 2)
         better = gcv < best_gcv
         best_gcv = torch.where(better, gcv, best_gcv)
         best_alpha = torch.where(better, a, best_alpha)
         best_rss = torch.where(better, rss, best_rss)
 
     W = V @ (VtXtY / (s2[:, None] + best_alpha[None, :] + 1e-12))
-
     if tf_indices is not None and len(tf_indices) > 0:
-        _gcv_ridge_tf_batch(XtX_sym, XtY, Y_norm2, n_eff, tf_indices, W, best_rss, best_alpha)
+        _gcv_ridge_tf_batch(XtX_sym, XtY, Y_norm2, n_eff, tf_indices, W, best_rss, best_alpha, best_gcv)
+    return W, best_rss, best_gcv
 
-    return W, best_rss, best_alpha
 
-
-def james_stein_sbl_from_suffstats(
+def sbl_ard_from_suffstats(
     XtX: torch.Tensor,
     XtY: torch.Tensor,
     Y_norm2: torch.Tensor,
     n_eff: float,
     tf_indices: np.ndarray,
-    n_iter: int = 2,
+    max_iter: int = 8,
+    tol: float = 1e-3,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Smooth James-Stein Sparse Bayesian Learning (Tipping 2001 ARD):
-      pi_g = max(0, (R^2_g - T/N_eff) / (R^2_g + T/N_eff)) in [0, 1)
-    Applies continuous weight pi_g^2 (skipping negligible batched solves where pi_g^2 <= 1e-2).
+    Converged Empirical-Bayes Sparse Bayesian Learning (Tipping 2001 ARD) smoothly
+    interpolated with GCV Ridge by exact adjusted R^2 signal reliability:
+      pi_g = max(0, (R^2_g - T/n_eff) / (R^2_g + T/n_eff)) in [0, 1).
     """
-    W0, rss0, _ = gcv_ridge_from_suffstats(XtX, XtY, Y_norm2, n_eff, tf_indices=tf_indices)
+    W0, rss0, gcv0 = gcv_ridge_from_suffstats(XtX, XtY, Y_norm2, n_eff, tf_indices=tf_indices)
     T, G = XtY.shape
     tss = torch.clamp(Y_norm2, min=1e-8)
-    r2 = torch.clamp(1.0 - rss0 / tss, min=0.0, max=0.99)
+    r2_raw = torch.clamp(1.0 - rss0 / tss, min=0.0, max=1.0)
+    r2_gcv = torch.clamp(1.0 - gcv0 / tss, min=0.0, max=1.0)
     dof_ratio = float(T) / max(n_eff, 1.0)
-    pi_js = torch.clamp((r2 - dof_ratio) / torch.clamp(r2 + dof_ratio, min=1e-8), min=0.0, max=1.0)
+    pi_js = torch.clamp((r2_raw - dof_ratio) / torch.clamp(r2_raw + dof_ratio, min=1e-8), min=0.0, max=1.0)
 
-    active_g = torch.where((pi_js ** 2) > 1e-2)[0]
-    if n_iter <= 0 or T <= 1 or active_g.numel() == 0:
-        return W0, r2, pi_js
+    active_g = torch.where(pi_js > 0.0)[0]
+    if max_iter <= 0 or T <= 1 or active_g.numel() == 0:
+        return W0, r2_gcv, pi_js
 
     XtX_sym = 0.5 * (XtX + XtX.T)
-    sig2 = torch.clamp(rss0 / max(n_eff - min(T, n_eff * 0.5), 1.0), min=1e-5)
+    df_resid = max(n_eff - float(T), 1.0)
+    sig2 = torch.clamp(rss0 / df_resid, min=1e-6)
     tf_map = {int(t): pos for pos, t in enumerate(tf_indices)}
 
     W_act = W0[:, active_g].clone()
@@ -197,7 +197,8 @@ def james_stein_sbl_from_suffstats(
     floor_var = (sig2_act[None, :] / max(n_eff, 1.0)) * float(T)
 
     chunk = max(16, min(256, int(16_000_000 // max(T * T, 1))))
-    for _ in range(n_iter):
+    for _ in range(max_iter):
+        W_prev = W_act
         prec = sig2_act[None, :] / (W_act ** 2 + floor_var)
         for col_i, g_orig in enumerate(act_list):
             if g_orig in tf_map:
@@ -205,291 +206,498 @@ def james_stein_sbl_from_suffstats(
         W_new = torch.empty_like(W_act)
         for c0 in range(0, Ga, chunk):
             c1 = min(c0 + chunk, Ga)
-            A_b = XtX_sym.unsqueeze(0) + torch.diag_embed(prec[:, c0:c1].T)
+            diag_p = torch.clamp(prec[:, c0:c1].T, min=1e-5)
+            A_b = XtX_sym.unsqueeze(0) + torch.diag_embed(diag_p)
             b_b = XtY_act[:, c0:c1].T.unsqueeze(-1)
-            W_new[:, c0:c1] = torch.linalg.solve(A_b, b_b).squeeze(-1).T
+            try:
+                W_new[:, c0:c1] = torch.linalg.solve(A_b, b_b).squeeze(-1).T
+            except RuntimeError:
+                A_b = A_b + 1e-3 * torch.eye(T, device=A_b.device, dtype=A_b.dtype).unsqueeze(0)
+                W_new[:, c0:c1] = torch.linalg.solve(A_b, b_b).squeeze(-1).T
         for col_i, g_orig in enumerate(act_list):
             if g_orig in tf_map:
                 W_new[tf_map[g_orig], col_i] = 0.0
+        rel_chg = float((torch.norm(W_new - W_prev) / torch.clamp(torch.norm(W_prev), min=1e-8)).item())
         W_act = W_new
+        if rel_chg < tol:
+            break
 
     W_out = W0.clone()
     w_sbl = (pi_js[active_g] ** 2)[None, :]
     W_out[:, active_g] = (1.0 - w_sbl) * W0[:, active_g] + w_sbl * W_act
-    return W_out, r2, pi_js
+    return W_out, r2_gcv, pi_js
 
 
-def _suffstats_from_tensors(
-    X_tf: torch.Tensor,
-    Y: torch.Tensor,
-    weights: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
-    N = X_tf.shape[0]
-    if weights is not None:
-        w = weights / torch.clamp(weights.sum(), min=1e-12)
-        n_eff = float(1.0 / torch.clamp((w ** 2).sum(), min=1e-12).item())
-        sw = torch.sqrt(w * n_eff)[:, None]
-        Xw = (X_tf - (w[:, None] * X_tf).sum(0, keepdim=True)) * sw
-        Yw = (Y - (w[:, None] * Y).sum(0, keepdim=True)) * sw
-    else:
-        n_eff = float(N)
-        Xw = X_tf - X_tf.mean(0, keepdim=True)
-        Yw = Y - Y.mean(0, keepdim=True)
-    return Xw.T @ Xw, Xw.T @ Yw, (Yw ** 2).sum(dim=0), n_eff
+def _lava_from_gram(
+    G_full: torch.Tensor,
+    N: int,
+    ntf_idx: np.ndarray,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], int]:
+    """
+    Exact full-N non-TF soft Lava spectral whitening directly from the (G x G) centered Gram matrix.
+    Returns (G_gls, V_k, S_k, shrink, UtZ_scaled, K_star) where for any chunk Zb:
+      Z_gls_b = Zb - ((Zb[:, ntf] @ V_k) / S_k) @ UtZ_scaled
+    is algebraically identical to full-matrix SVD Lava whitening at any N.
+    """
+    Gn = len(ntf_idx)
+    if Gn < 3 or N < 3:
+        return G_full.clone(), None, None, None, None, 0
+
+    dev = G_full.device
+    ntf_t = torch.tensor(ntf_idx, dtype=torch.long, device=dev)
+    G_nn = G_full[ntf_t][:, ntf_t].double()
+    G_nn = 0.5 * (G_nn + G_nn.T)
+    ev, V = torch.linalg.eigh(G_nn)
+    ev = torch.clamp(ev.flip(0), min=0.0)
+    V = V.flip(1)
+    m_s = min(N, Gn)
+    S = torch.sqrt(ev[:m_s])
+    k_star, tau = gavish_donoho_rank(S.detach().cpu().numpy(), N, Gn)
+    if k_star <= 0 or k_star >= m_s - 1:
+        return G_full.clone(), None, None, None, None, 0
+
+    Vk = V[:, :k_star]
+    Sk = torch.clamp(S[:k_star], min=1e-8)
+    shrink = torch.clamp(1.0 - float(tau) / Sk, min=0.0, max=0.999)
+    UtZ = (Vk.T @ G_full[ntf_t, :].double()) / Sk[:, None]
+    w_sh = 2.0 * shrink - shrink * shrink
+    G_gls = (G_full.double() - UtZ.T @ (w_sh[:, None] * UtZ)).float()
+    G_gls = 0.5 * (G_gls + G_gls.T)
+    UtZ_scaled = (shrink[:, None] * UtZ).float()
+    return G_gls, Vk.float(), Sk.float(), shrink.float(), UtZ_scaled, k_star
 
 
-def _cate_rr_deconfound_gamma(
-    Gamma: torch.Tensor,
-    Z_ref: torch.Tensor,
+def _cate_rr_from_gram(
+    G_half: torch.Tensor,
+    Nh: int,
     tf_idx: np.ndarray,
-    non_tf_idx: np.ndarray,
+    ntf_idx: np.ndarray,
 ) -> torch.Tensor:
     """
-    Exact Wang-Zhao-Hastie-Owen (2017) CATE-RR (Huber-initialized Tukey Biweight IRLS)
-    applied to an un-deconfounded half-split regression matrix Gamma (T x G) using
-    orthogonal non-TF residual loadings from Z_ref (Nh_ref x G):
-      1. Project Z_ref_ntf orthogonal to Z_ref_tf -> isotropic R_iso -> MP loadings Lam_u (Gn x K*).
-      2. Tukey Biweight IRLS of Gamma[:, ntf] on Lam_u -> exact dense confounder projection Omega (T x K*).
-         - On unconfounded data (even with nonlinear/copula/EIV spikes in R_iso): 90-95% of Gamma is 0,
-           so Tukey Biweight returns Omega = 0 -> ZERO regulator signal removed, ZERO TF-TF collider!
-         - On confounded data: removes 100% of dense confounder bias from Gamma[:, ntf]!
-      3. Constructs H_exact = Z_ref_tf @ Omega + H_perp_u (100% orthogonal to Z_ref_tf whenever Omega == 0!)
-         to cleanly deconfound the T x T TF block without opening Berkson colliders!
+    Exact full-N/2 Wang-Zhao-Hastie-Owen (2017) CATE-RR from the (G x G) centered split-half Gram matrix:
+      1. Un-deconfounded GCV Ridge Gamma from G_half (zero descendant conditioning).
+      2. Exact Schur complement R_perp^T R_perp = G_nn - G_nt G_tt^+ G_tn -> isotropic MP loadings Lam_u.
+      3. Strictly positive Cauchy IRLS (zero OLS rescue) -> Omega, W_ntf = Gamma_ntf - Omega @ Lam_u^T.
+      4. Exact full-N/2 TF-TF Gram projection via H_exact^T H_exact = Omega^T G_tt Omega + H_perp^T H_perp.
     """
-    dev = Gamma.device
-    Nh, G = Z_ref.shape
+    dev = G_half.device
+    G = G_half.shape[0]
     T = len(tf_idx)
-    if len(non_tf_idx) < max(20, T // 2) or Nh <= T + 10:
-        return Gamma
-
+    Gn = len(ntf_idx)
     tf_t = torch.tensor(tf_idx, dtype=torch.long, device=dev)
-    ntf_t = torch.tensor(non_tf_idx, dtype=torch.long, device=dev)
-    Zc = Z_ref - Z_ref.mean(0, keepdim=True)
-    Ztf = Zc[:, tf_t]
-    Zntf = Zc[:, ntf_t]
 
-    # Standardize Ztf identically to Gamma's predictor scale
-    ztf_sd = Ztf.std(0, keepdim=True)
-    Ztf_u = torch.where(ztf_sd > 1e-6, Ztf / torch.clamp(ztf_sd, min=1e-6), torch.zeros_like(Ztf))
+    G_tt = G_half[tf_t][:, tf_t].double()
+    G_tt = 0.5 * (G_tt + G_tt.T)
+    sd_t = torch.sqrt(torch.clamp(torch.diagonal(G_tt) / float(max(Nh, 1)), min=0.0))
+    inv_sd = torch.where(sd_t > 1e-6, 1.0 / torch.clamp(sd_t, min=1e-6), torch.zeros_like(sd_t))
 
-    U_t, S_t, _ = torch.linalg.svd(Ztf_u, full_matrices=False)
-    pos_t = S_t > (1e-6 * S_t[0].clamp(min=1e-8))
-    Q_tf = U_t[:, pos_t]
-    R_perp = Zntf - Q_tf @ (Q_tf.T @ Zntf)
-    r_sd = R_perp.std(0, keepdim=True)
-    inv_r_sd = torch.where(r_sd > 1e-6, 1.0 / torch.clamp(r_sd, min=1e-6), torch.zeros_like(r_sd))
-    R_iso = R_perp * inv_r_sd
+    G_tt_u = G_tt * (inv_sd[:, None] * inv_sd[None, :])
+    XtY = (G_half[tf_t, :].double() * inv_sd[:, None]).float()
+    Y2 = torch.clamp(torch.diagonal(G_half), min=0.0).float()
+    Gamma, _, _ = gcv_ridge_from_suffstats(G_tt_u.float(), XtY, Y2, float(Nh), tf_indices=tf_idx)
 
-    _, S_r, Vh_r = torch.linalg.svd(R_iso, full_matrices=False)
-    n_eff = max(Nh - Q_tf.shape[1], 1)
-    S_valid = S_r[: min(n_eff, len(non_tf_idx))]
-    k_star, _ = gavish_donoho_rank(S_valid.detach().cpu().numpy(), n_eff, len(non_tf_idx))
-    if k_star <= 0 or k_star >= min(n_eff, len(non_tf_idx)) - 1:
+    if Gn < 3 or Nh <= T + 2:
         return Gamma
 
-    Lambda_hat = Vh_r[:k_star].T * r_sd.T  # (Gn, k_star)
-    lam_norm = torch.clamp(torch.norm(Lambda_hat, dim=0, keepdim=True), min=1e-8)
-    Lam_u = Lambda_hat / lam_norm  # (Gn, k_star)
+    ntf_t = torch.tensor(ntf_idx, dtype=torch.long, device=dev)
+    G_nn = G_half[ntf_t][:, ntf_t].double()
+    G_nn = 0.5 * (G_nn + G_nn.T)
+    G_tn_u = G_half[tf_t][:, ntf_t].double() * inv_sd[:, None]
 
-    Gamma_ntf = Gamma[:, ntf_t]
-    Omega = tukey_irls_batched(Lam_u, Gamma_ntf, n_huber=8, n_tukey=7)  # (T, k_star)
+    ev_t, V_t = torch.linalg.eigh(G_tt_u)
+    pos_t = ev_t > (1e-12 * torch.clamp(ev_t.max(), min=1e-8))
+    inv_ev_t = torch.where(pos_t, 1.0 / torch.clamp(ev_t, min=1e-12), torch.zeros_like(ev_t))
+    rank_tf = int(pos_t.sum().item())
+    B_ols = V_t @ (inv_ev_t[:, None] * (V_t.T @ G_tn_u))
+    R_gram = G_nn - G_tn_u.T @ B_ols
+    R_gram = 0.5 * (R_gram + R_gram.T)
+
+    r_sd = torch.sqrt(torch.clamp(torch.diagonal(R_gram) / float(max(Nh, 1)), min=0.0))
+    inv_r = torch.where(r_sd > 1e-6, 1.0 / torch.clamp(r_sd, min=1e-6), torch.zeros_like(r_sd))
+    R_iso = R_gram * (inv_r[:, None] * inv_r[None, :])
+    R_iso = 0.5 * (R_iso + R_iso.T)
+
+    ev_r, V_r = torch.linalg.eigh(R_iso)
+    ev_r = torch.clamp(ev_r.flip(0), min=0.0)
+    V_r = V_r.flip(1)
+    n_eff = max(Nh - rank_tf, 1)
+    m_r = min(n_eff, Gn)
+    S_r = torch.sqrt(ev_r[:m_r])
+    k_c, _ = gavish_donoho_rank(S_r.detach().cpu().numpy(), n_eff, Gn)
+    if k_c <= 0 or k_c >= m_r - 1:
+        return Gamma
+
+    Lambda_hat = (V_r[:, :k_c] * r_sd[:, None]).float()
+    lam_norm = torch.clamp(torch.norm(Lambda_hat, dim=0, keepdim=True), min=1e-8)
+    Lam_u = Lambda_hat / lam_norm
+    Omega = huber_cauchy_irls_batched(Lam_u, Gamma[:, ntf_t], max_iter=50, tol=1e-4)
 
     W_out = Gamma.clone()
-    W_out[:, ntf_t] = Gamma_ntf - Omega @ Lam_u.T
+    W_out[:, ntf_t] = Gamma[:, ntf_t] - Omega @ Lam_u.T
 
-    # Exact collider-free TF -> TF deconfounding via H_exact = Ztf_u @ Omega + H_perp_u
-    H_perp_u = (R_iso @ Vh_r[:k_star].T) * lam_norm
-    H_exact = Ztf_u @ Omega + H_perp_u
-    Uh, Sh, _ = torch.linalg.svd(H_exact, full_matrices=False)
-    pos_h = Sh > (1e-5 * Sh[0].clamp(min=1e-8))
+    # Exact full-N/2 TF->TF Gram deconfounding (equals G_tt_u identically when Omega == 0)
+    Om64 = Omega.double()
+    ln64 = lam_norm.double().squeeze(0)
+    HtH = Om64.T @ G_tt_u @ Om64 + torch.diag(ev_r[:k_c] * (ln64 ** 2))
+    HtH = 0.5 * (HtH + HtH.T)
+    HtZ = Om64.T @ G_tt_u
+    ev_h, V_h = torch.linalg.eigh(HtH)
+    pos_h = ev_h > (1e-10 * torch.clamp(ev_h.max(), min=1e-8))
     if pos_h.any():
-        Qh = Uh[:, pos_h]
-        Ztf_clean = Ztf_u - Qh @ (Qh.T @ Ztf_u)
-        Xtx_tt, Xty_tt, y2_tt, ne_tt = _suffstats_from_tensors(Ztf_clean, Ztf_clean)
-        W_tt, _, _ = gcv_ridge_from_suffstats(Xtx_tt, Xty_tt, y2_tt, ne_tt, tf_indices=np.arange(T))
+        inv_ev_h = torch.where(pos_h, 1.0 / torch.clamp(ev_h, min=1e-10), torch.zeros_like(ev_h))
+        G_tt_clean = G_tt_u - HtZ.T @ (V_h @ (inv_ev_h[:, None] * (V_h.T @ HtZ)))
+        G_tt_clean = 0.5 * (G_tt_clean + G_tt_clean.T)
+        y2_tt = torch.clamp(torch.diagonal(G_tt_clean), min=0.0).float()
+        W_tt, _, _ = gcv_ridge_from_suffstats(G_tt_clean.float(), G_tt_clean.float(), y2_tt, float(Nh), tf_indices=np.arange(T))
         W_out[:, tf_t] = W_tt
     return W_out
 
 
-def _cyclic_nongaussian_core(Z_tf: torch.Tensor, dev: torch.device, seed: int = 42) -> tuple[np.ndarray, float]:
-    """Block-Triangular Cyclic Non-Gaussian Equilibrium Flow with convergence-based early stopping."""
-    N, T = Z_tf.shape
-    if T < 2:
+def _cyclic_nongaussian_core(Z_tf_cpu: np.ndarray, active_tf: np.ndarray, dev: torch.device, seed: int = 42) -> tuple[np.ndarray, float]:
+    """
+    Unconditional full-TF Block-Triangular Cyclic Non-Gaussian Flow with exact
+    full-data chunked gradients and out-of-sample Vuong (1989) likelihood-ratio weighting:
+      - Fits W_cyc on half 1 using exact full-half gradients (identical across chunk boundaries)
+        and evaluates out-of-sample on half 2 against BOTH the reversed graph W_cyc^T AND the
+        exact Gaussian-covariance likelihood baseline.
+      - Refits W_cyc on all N cells when held-out directional evidence is positive.
+      - Zero hard bimodality, kurtosis, SNR, T-cap, or pattern-rescue cutoffs.
+    """
+    N, T = Z_tf_cpu.shape
+    act_idx = np.where(active_tf)[0]
+    Ta = len(act_idx)
+    if Ta < 2 or N < 20:
         return np.zeros((T, T), dtype=np.float32), 0.0
 
-    if T > 200:
-        var_t = Z_tf.var(dim=0)
-        sub_idx = torch.topk(var_t, k=200).indices.sort().values
-        W_sub, snr = _cyclic_nongaussian_core(Z_tf[:, sub_idx], dev, seed=seed)
-        W_full = np.zeros((T, T), dtype=np.float32)
-        si = sub_idx.cpu().numpy()
-        W_full[np.ix_(si, si)] = W_sub
-        return W_full, snr
+    Za = Z_tf_cpu[:, act_idx].astype(np.float32, copy=False)
+    Za = Za - Za.mean(axis=0, keepdims=True)
+    sd = Za.std(axis=0, keepdims=True)
+    if float(np.max(sd)) <= 1e-8:
+        return np.zeros((T, T), dtype=np.float32), 0.0
+    Za = Za / np.maximum(sd, 1e-6)
 
-    gen = torch.Generator(device=dev).manual_seed(seed)
-    W_tt = torch.zeros((T, T), dtype=torch.float32, device=dev, requires_grad=True)
-    b_t = torch.zeros(T, dtype=torch.float32, device=dev, requires_grad=True)
-    log_scale = torch.zeros(T, dtype=torch.float32, device=dev, requires_grad=True)
-    skew = torch.zeros(T, dtype=torch.float32, device=dev, requires_grad=True)
-    log_tail = torch.zeros(T, dtype=torch.float32, device=dev, requires_grad=True)
-    log_nu = torch.full((T,), 1.5, dtype=torch.float32, device=dev, requires_grad=True)
-
-    eye_T = torch.eye(T, device=dev)
+    eye_T = torch.eye(Ta, device=dev)
     off_mask = 1.0 - eye_T
-    opt = torch.optim.Adam([W_tt, b_t, log_scale, skew, log_tail, log_nu], lr=0.05)
-    col_tau2 = torch.ones(T, device=dev)
-    edge_lam2 = torch.ones((T, T), device=dev)
-    bs = min(N, 512)
-    prev_ema = float("inf")
-    ema_loss = 0.0
+    eval_chunk = 16384
 
-    for step in range(300):
-        opt.zero_grad()
-        Zb = Z_tf[torch.randint(0, N, (bs,), generator=gen, device=dev)] if N > bs else Z_tf
-        W_eff = W_tt * off_mask
-        eps = Zb - (Zb @ W_eff + b_t[None, :])
+    def _fit_flow(Z_arr: np.ndarray, steps: int = 80):
+        Nm = Z_arr.shape[0]
+        on_gpu = (Nm * Ta <= 32_000_000)
+        Zt = torch.from_numpy(Z_arr).to(dev) if on_gpu else None
+        W_tt = torch.zeros((Ta, Ta), dtype=torch.float32, device=dev, requires_grad=True)
+        b_t = torch.zeros(Ta, dtype=torch.float32, device=dev, requires_grad=True)
+        log_scale = torch.zeros(Ta, dtype=torch.float32, device=dev, requires_grad=True)
+        skew = torch.zeros(Ta, dtype=torch.float32, device=dev, requires_grad=True)
+        log_tail = torch.zeros(Ta, dtype=torch.float32, device=dev, requires_grad=True)
+        log_nu = torch.full((Ta,), 1.5, dtype=torch.float32, device=dev, requires_grad=True)
+        opt = torch.optim.Adam([W_tt, b_t, log_scale, skew, log_tail, log_nu], lr=0.06)
+        col_tau2 = torch.ones(Ta, device=dev)
+        edge_lam2 = torch.ones((Ta, Ta), device=dev)
+        prev_l = float("inf")
 
-        sc = torch.exp(torch.clamp(log_scale, -4.0, 4.0))
-        dl = torch.exp(torch.clamp(log_tail, -1.5, 1.5))
-        nu = F.softplus(log_nu) + 2.5
-        u = eps / sc
-        arg = dl * torch.asinh(u) - skew
-        y = torch.sinh(arg)
-        log_c = torch.lgamma(0.5 * (nu + 1.0)) - torch.lgamma(0.5 * nu) - 0.5 * torch.log(math.pi * nu)
-        log_pt = log_c - 0.5 * (nu + 1.0) * torch.log1p((y * y) / nu)
-        abs_a = torch.abs(arg)
-        log_cosh = abs_a + F.softplus(-2.0 * abs_a) - math.log(2.0)
-        ll = (log_pt + torch.log(dl) + log_cosh - 0.5 * torch.log1p(u * u) - torch.log(sc)).sum(dim=1).mean()
+        for step in range(steps):
+            opt.zero_grad()
+            tot_nll = 0.0
+            for s0 in range(0, Nm, eval_chunk):
+                s1 = min(s0 + eval_chunk, Nm)
+                Zb = Zt[s0:s1] if on_gpu else torch.from_numpy(Z_arr[s0:s1]).to(dev)
+                W_eff = W_tt * off_mask
+                sc = torch.exp(torch.clamp(log_scale, -4.0, 4.0))
+                dl = torch.exp(torch.clamp(log_tail, -1.5, 1.5))
+                nu = F.softplus(log_nu) + 2.5
+                log_c = torch.lgamma(0.5 * (nu + 1.0)) - torch.lgamma(0.5 * nu) - 0.5 * torch.log(math.pi * nu)
+                eps = Zb - (Zb @ W_eff + b_t[None, :])
+                u = eps / sc
+                arg = dl * torch.asinh(u) - skew
+                y = torch.sinh(arg)
+                log_pt = log_c - 0.5 * (nu + 1.0) * torch.log1p((y * y) / nu)
+                abs_a = torch.abs(arg)
+                log_cosh = abs_a + F.softplus(-2.0 * abs_a) - math.log(2.0)
+                ll_c = (log_pt + torch.log(dl) + log_cosh - 0.5 * torch.log1p(u * u) - torch.log(sc)).sum() / float(Nm)
+                (-ll_c).backward()
+                tot_nll += float((-ll_c).item())
 
-        _, logabsdet = torch.linalg.slogdet(eye_T - W_eff.T)
-        log_det = torch.clamp(logabsdet, min=math.log(1e-6))
+            W_eff = W_tt * off_mask
+            _, logabsdet = torch.linalg.slogdet(eye_T - W_eff.T)
+            log_det = torch.clamp(logabsdet, min=math.log(1e-6))
+            prec = 1.0 / torch.clamp(col_tau2[:, None] * edge_lam2, min=1e-5)
+            reg = 0.5 * (prec * (W_eff ** 2)).sum() / float(Nm)
+            (-log_det + reg).backward()
+            lv = tot_nll - float(log_det.item()) + float(reg.item())
+            torch.nn.utils.clip_grad_norm_([W_tt, b_t, log_scale, skew, log_tail, log_nu], 5.0)
+            opt.step()
 
-        prec = 1.0 / torch.clamp(col_tau2[:, None] * edge_lam2, min=1e-5)
-        reg = 0.5 * (prec * (W_eff ** 2)).sum() / float(N)
+            if (step + 1) % 20 == 0:
+                with torch.no_grad():
+                    W2 = (W_tt * off_mask).detach() ** 2
+                    col_tau2 = torch.clamp(W2.mean(dim=1) + 1.0 / float(Nm), min=1e-4, max=10.0)
+                    edge_lam2 = torch.clamp((W2 / col_tau2[:, None]) + 1.0 / float(Nm), min=1e-4, max=10.0)
+                if abs(prev_l - lv) / max(abs(prev_l), 1.0) < 1e-4:
+                    break
+                prev_l = lv
+        return (
+            (W_tt * off_mask).detach(),
+            b_t.detach(),
+            torch.exp(torch.clamp(log_scale.detach(), -4.0, 4.0)),
+            skew.detach(),
+            torch.exp(torch.clamp(log_tail.detach(), -1.5, 1.5)),
+            F.softplus(log_nu.detach()) + 2.5,
+        )
 
-        loss = -(ll + log_det) + reg
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_([W_tt, b_t, log_scale, skew, log_tail, log_nu], 5.0)
-        opt.step()
-
-        lv = float(loss.item())
-        ema_loss = lv if step == 0 else 0.85 * ema_loss + 0.15 * lv
-
-        if (step + 1) % 30 == 0:
-            with torch.no_grad():
-                W2 = W_eff.detach() ** 2
-                col_tau2 = torch.clamp(W2.mean(dim=1) + 1.0 / float(N), min=1e-4, max=10.0)
-                edge_lam2 = torch.clamp((W2 / col_tau2[:, None]) + 1.0 / float(N), min=1e-4, max=10.0)
-            if step >= 89 and abs(prev_ema - ema_loss) / max(abs(prev_ema), 1.0) < 5e-4:
-                break
-            prev_ema = ema_loss
+    Z_tr = Za[0::2]
+    Z_va = Za[1::2]
+    Nv = Z_va.shape[0]
+    W_c1, b_c1, sc_c1, sk_c1, dl_c1, nu_c1 = _fit_flow(Z_tr, steps=80)
 
     with torch.no_grad():
-        W_cyc = (W_tt * off_mask).detach()
-        eps_f = Z_tf - (Z_tf @ W_cyc + b_t[None, :].detach())
-        eps_s = (eps_f - eps_f.mean(0, keepdim=True)) / torch.clamp(eps_f.std(0, keepdim=True), min=1e-6)
-        skew2 = (eps_s ** 3).mean(0) ** 2
-        ex_kurt = (eps_s ** 4).mean(0) - 3.0
-        ng_stat = float(((N / 6.0) * (skew2 + 0.25 * torch.clamp(ex_kurt, min=0.0) ** 2)).median().item())
-        _, lad_f = torch.linalg.slogdet(eye_T - W_cyc.T)
-        snr = float(ng_stat / (ng_stat + 18.42)) if float(lad_f.item()) > -2.0 else 0.0
-    return W_cyc.cpu().numpy().astype(np.float32), snr
+        G_tr = torch.zeros((Ta, Ta), dtype=torch.float64, device=dev)
+        s_tr = torch.zeros(Ta, dtype=torch.float64, device=dev)
+        for s0 in range(0, Z_tr.shape[0], eval_chunk):
+            Zb = torch.from_numpy(Z_tr[s0 : min(s0 + eval_chunk, Z_tr.shape[0])]).to(dev).double()
+            s_tr += Zb.sum(dim=0)
+            G_tr += Zb.T @ Zb
+        mu_tr = s_tr / float(Z_tr.shape[0])
+        G_tr = G_tr - float(Z_tr.shape[0]) * torch.outer(mu_tr, mu_tr)
+        G_tr = 0.5 * (G_tr + G_tr.T)
 
+        log_c = torch.lgamma(0.5 * (nu_c1 + 1.0)) - torch.lgamma(0.5 * nu_c1) - 0.5 * torch.log(math.pi * nu_c1)
+        _, lad_c1 = torch.linalg.slogdet(eye_T - W_c1.T)
+        lad_val = float(lad_c1.item())
+        Sig_tr = (G_tr / float(Z_tr.shape[0])) + 1e-5 * torch.eye(Ta, dtype=torch.float64, device=dev)
+        _, logdet_sig = torch.linalg.slogdet(Sig_tr)
+        Sig_inv = torch.linalg.inv(Sig_tr).float()
+        mu_tr_f = mu_tr.float()
 
-def _fit_cv_epistasis_head(
-    Z_log_tf: torch.Tensor,
-    R1: torch.Tensor,
-    W_pert: np.ndarray,
+        d_rev_sum, d_rev_sq = 0.0, 0.0
+        d_gau_sum, d_gau_sq = 0.0, 0.0
+        for s0 in range(0, Nv, eval_chunk):
+            Zb = torch.from_numpy(Z_va[s0 : min(s0 + eval_chunk, Nv)]).to(dev)
+            eps_c = Zb - (Zb @ W_c1 + b_c1[None, :])
+            eps_r = Zb - (Zb @ W_c1.T + b_c1[None, :])
+            vals = []
+            for res_t in (eps_c, eps_r):
+                u = res_t / sc_c1
+                arg = dl_c1 * torch.asinh(u) - sk_c1
+                y = torch.sinh(arg)
+                log_pt = log_c - 0.5 * (nu_c1 + 1.0) * torch.log1p((y * y) / nu_c1)
+                abs_a = torch.abs(arg)
+                log_cosh = abs_a + F.softplus(-2.0 * abs_a) - math.log(2.0)
+                vals.append((log_pt + torch.log(dl_c1) + log_cosh - 0.5 * torch.log1p(u * u) - torch.log(sc_c1)).sum(dim=1).double() + lad_val)
+            Zc_v = Zb - mu_tr_f[None, :]
+            ll_g = -0.5 * (Ta * math.log(2.0 * math.pi) + float(logdet_sig.item()) + ((Zc_v @ Sig_inv) * Zc_v).sum(dim=1).double())
+            dr = vals[0] - vals[1]
+            dg = vals[0] - ll_g
+            d_rev_sum += float(dr.sum().item()); d_rev_sq += float((dr ** 2).sum().item())
+            d_gau_sum += float(dg.sum().item()); d_gau_sq += float((dg ** 2).sum().item())
+
+        def _vuong_w(s_sum: float, s_sq: float) -> float:
+            dm = s_sum / float(Nv)
+            dv = max(s_sq / float(Nv) - dm * dm, 1e-12)
+            zv = dm / max(math.sqrt(dv / float(Nv)), 1e-12)
+            if zv <= 0.0:
+                return 0.0
+            z2 = zv * zv
+            return max(0.0, (z2 - 9.0) / (z2 + 9.0))
+
+        w_dir = _vuong_w(d_rev_sum, d_rev_sq) * _vuong_w(d_gau_sum, d_gau_sq)
+        stab = math.exp(-max(0.0, -lad_val))
+        asym_energy = float(torch.norm(W_c1 - W_c1.T).item() / torch.clamp(torch.norm(W_c1) + torch.norm(W_c1.T), min=1e-8).item())
+        lam_cyc = float(0.5 * stab * w_dir * asym_energy)
+
+    if lam_cyc > 0.0:
+        W_cf, _, _, _, _, _ = _fit_flow(Za, steps=80)
+    else:
+        W_cf = W_c1
+    W_full = np.zeros((T, T), dtype=np.float32)
+    W_full[np.ix_(act_idx, act_idx)] = W_cf.cpu().numpy().astype(np.float32)
+    return W_full, lam_cyc
+
+def _fit_cv_epistasis_chunked(
+    X,
+    transform: StreamingCanonicalTransform,
+    W_r2r: torch.Tensor,
     tf_idx: np.ndarray,
+    active_mask: np.ndarray,
     dev: torch.device,
     seed: int = 42,
+    chunk_size: int = 8192,
 ) -> dict:
-    """Centered, Non-TF-Validated, Leak-Free 2-Fold CV Gavish-Donoho Rank-R* Bilinear Epistasis Head."""
-    N, T = Z_log_tf.shape
-    G = R1.shape[1]
-    out = {"R_epi": 0, "act_t": None, "iu": None, "ju": None, "mu_th": None, "mu_p": None, "proj": None, "C": None, "r2_val": 0.0}
-    if T < 2 or N < 60:
-        return out
-    if T <= 64:
-        act_t = torch.arange(T, device=dev)
-    else:
-        act_t = torch.topk(torch.tensor(np.linalg.norm(W_pert, axis=1), device=dev), k=64).indices
-    Ta = len(act_t)
-    iu, ju = torch.triu_indices(Ta, Ta, offset=1, device=dev)
+    """
+    Smooth, leak-free, full-N 2-fold CV Sym^2 epistasis head over the active TF subspace.
+    Uses ONE unified orthogonally invariant Sym^2 (offset=0) spectral basis V_tf across all T
+    and restricts rank/CV computation strictly to active genes (exact silent-gene invariance).
+    """
+    N, G = X.shape
+    T = len(tf_idx)
+    empty = {
+        "R_epi": 0, "gamma_epi": 0.0, "V_tf": None, "iu": None, "ju": None,
+        "mu_th": None, "mu_p": None, "proj": None, "C": None, "r2_val": 0.0,
+    }
+    act_genes = np.where(active_mask)[0]
+    Ga = len(act_genes)
+    if T < 2 or N < 20 or Ga < 2:
+        return empty
 
-    non_tf_idx = np.setdiff1d(np.arange(G), tf_idx)
-    eval_cols = torch.tensor(non_tf_idx if len(non_tf_idx) >= 10 else np.arange(G), dtype=torch.long, device=dev)
-    R1_eval = R1[:, eval_cols]
+    tf_t = torch.tensor(tf_idx, dtype=torch.long, device=dev)
+    act_g_t = torch.tensor(act_genes, dtype=torch.long, device=dev)
+    W_r2r_a = W_r2r[:, act_g_t]
 
     rng = np.random.default_rng(seed + 17)
-    perm = rng.permutation(N)
-    folds = [
-        (torch.tensor(perm[: N // 2], dtype=torch.long, device=dev), torch.tensor(perm[N // 2 :], dtype=torch.long, device=dev)),
-        (torch.tensor(perm[N // 2 :], dtype=torch.long, device=dev), torch.tensor(perm[: N // 2], dtype=torch.long, device=dev)),
-    ]
+    is_f0 = np.zeros(N, dtype=bool)
+    is_f0[rng.permutation(N)[: N // 2]] = True
+    n_f0 = int(is_f0.sum())
+    n_f1 = N - n_f0
+    if n_f0 < 10 or n_f1 < 10:
+        return empty
 
-    r2_folds = []
-    for tr_idx, va_idx in folds:
-        th_tr = torch.tanh(Z_log_tf[tr_idx][:, act_t])
-        mu_th = th_tr.mean(0, keepdim=True)
-        sa_tr = th_tr - mu_th
-        sa_va = torch.tanh(Z_log_tf[va_idx][:, act_t]) - mu_th
+    sum_th_raw = [torch.zeros(T, dtype=torch.float64, device=dev), torch.zeros(T, dtype=torch.float64, device=dev)]
+    th_gram_raw = torch.zeros((T, T), dtype=torch.float64, device=dev)
+    sum_r = [torch.zeros(Ga, dtype=torch.float64, device=dev), torch.zeros(Ga, dtype=torch.float64, device=dev)]
+    for s0 in range(0, N, chunk_size):
+        s1 = min(s0 + chunk_size, N)
+        Zb = transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=True, return_pert=False)
+        Ztf_b = Zb[:, tf_t]
+        th_b = torch.tanh(Ztf_b).double()
+        th_gram_raw += th_b.T @ th_b
+        R_b = (Zb[:, act_g_t] - Ztf_b @ W_r2r_a).double()
+        m0 = torch.tensor(is_f0[s0:s1], dtype=torch.bool, device=dev)
+        if m0.any():
+            sum_th_raw[0] += th_b[m0].sum(dim=0)
+            sum_r[0] += R_b[m0].sum(dim=0)
+        m1 = ~m0
+        if m1.any():
+            sum_th_raw[1] += th_b[m1].sum(dim=0)
+            sum_r[1] += R_b[m1].sum(dim=0)
+        del Zb, Ztf_b, th_b, R_b
 
-        P_tr_raw = sa_tr[:, iu] * sa_tr[:, ju]
-        mu_p = P_tr_raw.mean(0, keepdim=True)
-        P_tr = P_tr_raw - mu_p
-        P_va = sa_va[:, iu] * sa_va[:, ju] - mu_p
+    mu_th_all_t = (sum_th_raw[0] + sum_th_raw[1]) / float(N)
+    th_gram = th_gram_raw - float(N) * torch.outer(mu_th_all_t, mu_th_all_t)
+    th_gram = 0.5 * (th_gram + th_gram.T)
+    ev_tf, V_tf_all = torch.linalg.eigh(th_gram)
+    ev_tf = torch.clamp(ev_tf.flip(0), min=0.0)
+    V_tf_all = V_tf_all.flip(1)
+    max_ev = float(ev_tf[0].item()) if ev_tf.numel() > 0 else 0.0
+    if max_ev <= 1e-12:
+        return empty
+    pos_tf = int((ev_tf > 1e-8 * max_ev).sum().item())
+    if pos_tf < 2:
+        return empty
+    d_tf = min(pos_tf, 32)
+    V_tf = V_tf_all[:, :d_tf].float()
+    iu, ju = torch.triu_indices(d_tf, d_tf, offset=0, device=dev)
+    P_dim = int(iu.numel())
+    if P_dim == 0:
+        return empty
 
-        R_tr_mu = R1_eval[tr_idx].mean(0, keepdim=True)
-        R_tr = R1_eval[tr_idx] - R_tr_mu
-        R_va = R1_eval[va_idx] - R_tr_mu
+    mu_th_f = [((sum_th_raw[0] / float(n_f0)).float() @ V_tf), ((sum_th_raw[1] / float(n_f1)).float() @ V_tf)]
+    mu_th_all = (mu_th_all_t.float() @ V_tf)
+    mu_r_f = [(sum_r[0] / float(n_f0)).float(), (sum_r[1] / float(n_f1)).float()]
 
-        C_tr_cross = (P_tr.T @ R_tr) / float(len(tr_idx))
-        U_tr, S_tr, _ = torch.linalg.svd(C_tr_cross, full_matrices=False)
-        r_k, _ = gavish_donoho_rank(S_tr.detach().cpu().numpy(), P_tr.shape[1], R_tr.shape[1])
+    sum_p = [torch.zeros(P_dim, dtype=torch.float64, device=dev), torch.zeros(P_dim, dtype=torch.float64, device=dev)]
+    PtP = [torch.zeros((P_dim, P_dim), dtype=torch.float64, device=dev), torch.zeros((P_dim, P_dim), dtype=torch.float64, device=dev)]
+    PtR = [torch.zeros((P_dim, Ga), dtype=torch.float64, device=dev), torch.zeros((P_dim, Ga), dtype=torch.float64, device=dev)]
+    R2_f = [torch.zeros(Ga, dtype=torch.float64, device=dev), torch.zeros(Ga, dtype=torch.float64, device=dev)]
+
+    for s0 in range(0, N, chunk_size):
+        s1 = min(s0 + chunk_size, N)
+        Zb = transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=True, return_pert=False)
+        Ztf_b = Zb[:, tf_t]
+        th_b = torch.tanh(Ztf_b) @ V_tf
+        R_b = Zb[:, act_g_t] - Ztf_b @ W_r2r_a
+        m0 = torch.tensor(is_f0[s0:s1], dtype=torch.bool, device=dev)
+        for fi, mask in enumerate((m0, ~m0)):
+            if mask.any():
+                sa = th_b[mask] - mu_th_f[fi][None, :]
+                Pb = (sa[:, iu] * sa[:, ju]).double()
+                Rb = (R_b[mask] - mu_r_f[fi][None, :]).double()
+                sum_p[fi] += Pb.sum(dim=0)
+                PtP[fi] += Pb.T @ Pb
+                PtR[fi] += Pb.T @ Rb
+                R2_f[fi] += (Rb ** 2).sum(dim=0)
+        del Zb, Ztf_b, th_b, R_b
+
+    C_folds, U_folds, mu_p_folds = [], [], []
+    n_f = [n_f0, n_f1]
+    for fi in range(2):
+        mp = sum_p[fi] / float(n_f[fi])
+        mu_p_folds.append(mp.float())
+        PtP_c = PtP[fi] - float(n_f[fi]) * torch.outer(mp, mp)
+        PtR_c = PtR[fi]
+        U_tr, S_tr, _ = torch.linalg.svd((PtR_c / float(n_f[fi])).float(), full_matrices=False)
+        r_k, _ = gavish_donoho_rank(S_tr.detach().cpu().numpy(), P_dim, Ga)
         r_k = min(r_k, 20)
         if r_k <= 0:
-            r2_folds.append(0.0)
-            continue
-        Z_tr_int = P_tr @ U_tr[:, :r_k]
-        Z_va_int = P_va @ U_tr[:, :r_k]
-        XtX_tr, XtY_tr, Y2_tr, n_tr = _suffstats_from_tensors(Z_tr_int, R_tr)
-        C_tr, _, _ = gcv_ridge_from_suffstats(XtX_tr, XtY_tr, Y2_tr, n_tr)
-        pred_va = Z_va_int @ C_tr
-        denom_va = max(float((R_va ** 2).sum().item()), 1e-8)
-        r2_folds.append(float(1.0 - ((R_va - pred_va) ** 2).sum().item() / denom_va))
+            U_folds.append(None); C_folds.append(None)
+        else:
+            Uk = U_tr[:, :r_k]
+            XtX_k = (Uk.double().T @ PtP_c @ Uk.double()).float()
+            XtY_k = (Uk.double().T @ PtR_c).float()
+            C_tr, _, _ = gcv_ridge_from_suffstats(XtX_k, XtY_k, R2_f[fi].float(), float(n_f[fi]))
+            U_folds.append(Uk); C_folds.append(C_tr)
 
-    mean_r2_cv = float(np.mean(r2_folds))
-    min_r2_cv = float(np.min(r2_folds))
-    if min_r2_cv <= 1e-3 or mean_r2_cv <= 2e-3:
-        return out
+    tf_set = set(int(t) for t in tf_idx)
+    eval_local = np.array([i for i, g in enumerate(act_genes) if int(g) not in tf_set], dtype=int)
+    eval_t = torch.tensor(eval_local if len(eval_local) > 0 else np.arange(Ga), dtype=torch.long, device=dev)
+    cv_num = 0.0; cv_num_sq = 0.0; cv_den = 0.0; cv_tss = 0.0
+    for s0 in range(0, N, chunk_size):
+        s1 = min(s0 + chunk_size, N)
+        Zb = transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=True, return_pert=False)
+        Ztf_b = Zb[:, tf_t]
+        th_b = torch.tanh(Ztf_b) @ V_tf
+        R_b = Zb[:, act_g_t] - Ztf_b @ W_r2r_a
+        m0 = torch.tensor(is_f0[s0:s1], dtype=torch.bool, device=dev)
+        for tr_fi, va_mask in ((0, ~m0), (1, m0)):
+            if not va_mask.any():
+                continue
+            R_va = (R_b[va_mask] - mu_r_f[tr_fi][None, :])[:, eval_t].double()
+            cv_tss += float((R_va ** 2).sum().item())
+            if U_folds[tr_fi] is None:
+                continue
+            sa_va = th_b[va_mask] - mu_th_f[tr_fi][None, :]
+            P_va = sa_va[:, iu] * sa_va[:, ju] - mu_p_folds[tr_fi][None, :]
+            pred_va = ((P_va @ U_folds[tr_fi]) @ C_folds[tr_fi][:, eval_t]).double()
+            dots = (R_va * pred_va).sum(dim=1)
+            cv_num += float(dots.sum().item())
+            cv_num_sq += float((dots ** 2).sum().item())
+            cv_den += float((pred_va ** 2).sum().item())
+        del Zb, Ztf_b, th_b, R_b
 
-    th_all = torch.tanh(Z_log_tf[:, act_t])
-    mu_th_f = th_all.mean(0, keepdim=True)
-    sa_all = th_all - mu_th_f
-    P_raw = sa_all[:, iu] * sa_all[:, ju]
-    mu_p_f = P_raw.mean(0, keepdim=True)
-    P_all = P_raw - mu_p_f
-    C_cross = (P_all.T @ R1) / float(N)
-    U_c, S_c, _ = torch.linalg.svd(C_cross, full_matrices=False)
-    R_star, _ = gavish_donoho_rank(S_c.detach().cpu().numpy(), P_all.shape[1], G)
-    R_star = min(max(R_star, 1), 20)
-    Z_int = P_all @ U_c[:, :R_star]
-    XtX_f, XtY_f, Y2_f, n_f = _suffstats_from_tensors(Z_int, R1)
-    C_full, _, _ = gcv_ridge_from_suffstats(XtX_f, XtY_f, Y2_f, n_f)
-    out.update({
+    var_dot = max(cv_num_sq / float(N) - (cv_num / float(N)) ** 2, 0.0)
+    se_cv = math.sqrt(var_dot * float(N))
+    gamma_epi = float(np.clip((cv_num - 3.0 * se_cv) / max(cv_den, 1e-12), 0.0, 1.0)) if cv_den > 1e-12 else 0.0
+    r2_cv = float((2.0 * gamma_epi * cv_num - (gamma_epi ** 2) * cv_den) / max(cv_tss, 1e-12)) if gamma_epi > 0.0 else 0.0
+    if gamma_epi <= 0.0:
+        return empty
+
+    mp_all = (sum_p[0] + sum_p[1]) / float(N)
+    PtP_all = (PtP[0] + PtP[1]) - float(N) * torch.outer(mp_all, mp_all)
+    PtR_all = PtR[0] + PtR[1]
+    R2_all = R2_f[0] + R2_f[1]
+    U_c, S_c, _ = torch.linalg.svd((PtR_all / float(N)).float(), full_matrices=False)
+    R_star, _ = gavish_donoho_rank(S_c.detach().cpu().numpy(), P_dim, Ga)
+    R_star = min(R_star, 20)
+    if R_star <= 0:
+        return empty
+
+    Uk_f = U_c[:, :R_star]
+    XtX_f = (Uk_f.double().T @ PtP_all @ Uk_f.double()).float()
+    XtY_f = (Uk_f.double().T @ PtR_all).float()
+    C_act, _, _ = gcv_ridge_from_suffstats(XtX_f, XtY_f, R2_all.float(), float(N))
+    C_full = np.zeros((R_star, G), dtype=np.float32)
+    C_full[:, act_genes] = (gamma_epi * C_act).detach().cpu().numpy().astype(np.float32)
+
+    return {
         "R_epi": R_star,
-        "act_t": act_t.detach().cpu().numpy(),
+        "gamma_epi": round(gamma_epi, 4),
+        "V_tf": V_tf.detach().cpu().numpy().astype(np.float32),
         "iu": iu.detach().cpu().numpy(),
         "ju": ju.detach().cpu().numpy(),
-        "mu_th": mu_th_f.detach().cpu().numpy().astype(np.float32),
-        "mu_p": mu_p_f.detach().cpu().numpy().astype(np.float32),
-        "proj": U_c[:, :R_star].detach().cpu().numpy().astype(np.float32),
-        "C": C_full.detach().cpu().numpy().astype(np.float32),
-        "r2_val": mean_r2_cv,
-    })
-    return out
-
+        "mu_th": mu_th_all.detach().cpu().numpy().astype(np.float32),
+        "mu_p": mp_all.float().detach().cpu().numpy().astype(np.float32),
+        "proj": Uk_f.detach().cpu().numpy().astype(np.float32),
+        "C": C_full,
+        "r2_val": round(r2_cv, 5),
+    }
 
 def _mask_inactive_weights(W: np.ndarray, active_mask: np.ndarray, tf_idx: np.ndarray) -> np.ndarray:
     W = W.copy()
@@ -500,381 +708,6 @@ def _mask_inactive_weights(W: np.ndarray, active_mask: np.ndarray, tf_idx: np.nd
         if 0 <= g < W.shape[1]:
             W[pos, g] = 0.0
     return W
-
-
-def _stabilize_sign_js(W_gls: torch.Tensor, W_untr: torch.Tensor, pi_g: torch.Tensor) -> torch.Tensor:
-    """
-    Dimensionless James-Stein pi_g^2 sign pooling between deconfounded W_gls and
-    un-deconfounded collider-free W_untr (zero new constants!):
-      - High-R^2 confounded/ODE targets (pi_g^2 ~ 0.9): preserves exact deconfounded W_gls sign!
-      - Low-R^2 sparse single-cell targets (pi_g^2 ~ 0.04): prevents Lava sign-flipping!
-    """
-    wg_n = W_gls / torch.clamp(torch.sqrt((W_gls ** 2).mean(dim=0, keepdim=True)), min=1e-8)
-    wu_n = W_untr / torch.clamp(torch.sqrt((W_untr ** 2).mean(dim=0, keepdim=True)), min=1e-8)
-    p2 = (pi_g ** 2)[None, :]
-    return torch.sign(p2 * wg_n + (1.0 - p2) * wu_n + 1e-12)
-
-
-def _fit_streaming_large_n(
-    X,
-    tf_idx: np.ndarray,
-    transform: StreamingCanonicalTransform,
-    dev: torch.device,
-    seed: int,
-    compute_fdr: bool,
-    fdr_alpha: float,
-    prior_weights: Optional[np.ndarray],
-    split_labels: Optional[np.ndarray],
-    chunk_size: int = 8192,
-) -> dict:
-    """
-    Bounded-memory streaming sufficient-statistics path for N > 32,768 cells:
-    - Non-TF Lava GLS for structural GRN + data-driven local weight w_loc = 0.5 * math.sqrt(max(mean_pi, 0.0))
-    - EIV-deattenuated PR -> CP10K perturbation elasticities
-    - Exact streaming Wang-Zhao-Hastie-Owen CATE-RR (Tukey Biweight IRLS) Mirror e-BH
-      using full-N un-deconfounded half-split Gamma_1, Gamma_2 and per-half orthogonal sketches!
-    """
-    N, G = X.shape
-    T = len(tf_idx)
-    kappa = transform.kappa_shot
-    active_mask = transform.active_mask
-    non_tf_mask = np.ones(G, dtype=bool)
-    non_tf_mask[tf_idx] = False
-    non_tf_idx = np.where(non_tf_mask & active_mask)[0]
-    tf_t = torch.tensor(tf_idx, dtype=torch.long, device=dev)
-    ntf_t = torch.tensor(non_tf_idx, dtype=torch.long, device=dev)
-    tf_act_t = torch.tensor(active_mask[tf_idx], dtype=torch.bool, device=dev)
-
-    rng = np.random.default_rng(seed)
-    n_sub = min(N, 16384)
-    sub_idx = np.sort(rng.choice(N, size=n_sub, replace=False))
-
-    Z_sub_raw = np.empty((n_sub, G), dtype=np.float32)
-    for s0 in range(0, n_sub, chunk_size):
-        s1 = min(s0 + chunk_size, n_sub)
-        idx_c = sub_idx[s0:s1]
-        zp, _ = transform.transform_chunk(X[idx_c], 0, len(idx_c), apply_copula=False)
-        Z_sub_raw[s0:s1] = zp
-
-    if kappa < 0.999:
-        transform.copula_mapper = StreamingCopulaMapper().fit(Z_sub_raw, active_mask)
-        Z_sub_cop = transform.copula_mapper.transform(Z_sub_raw)
-        Z_sub_np = (kappa * Z_sub_raw + (1.0 - kappa) * Z_sub_cop).astype(np.float32)
-    else:
-        Z_sub_np = Z_sub_raw
-
-    Z_sub = torch.tensor(Z_sub_np, dtype=torch.float32, device=dev)
-    Z_sub_mean = Z_sub.mean(0, keepdim=True)
-
-    # Non-TF Lava right singular basis V_k on subsample for structural GRN
-    V_k = None
-    S_k_scaled = None
-    shrink = None
-    U_sub_k = None
-    K_star = 0
-    if len(non_tf_idx) >= max(20, T // 2):
-        U_sub_k, S_sub, Vh_sub = torch.linalg.svd(Z_sub[:, ntf_t], full_matrices=False)
-        K_star, tau_sub = gavish_donoho_rank(S_sub.detach().cpu().numpy(), n_sub, len(non_tf_idx))
-        if K_star > 0 and K_star < min(n_sub, len(non_tf_idx)) - 1:
-            V_k = Vh_sub[:K_star].T
-            shrink = torch.clamp(1.0 - float(tau_sub) / torch.clamp(S_sub[:K_star], min=1e-8), min=0.0, max=0.999)
-            S_k_scaled = S_sub[:K_star] * math.sqrt(float(N) / float(n_sub))
-            U_sub_k = U_sub_k[:, :K_star]
-            Z_sub_gls = apply_spectral_trim(Z_sub, U_sub_k, shrink)
-        else:
-            K_star = 0
-            U_sub_k = None
-            Z_sub_gls = Z_sub
-    else:
-        Z_sub_gls = Z_sub
-
-    Zstf_c = Z_sub_gls[:, tf_t] - Z_sub_gls[:, tf_t].mean(0, keepdim=True)
-    Zstf_s = torch.where(tf_act_t[None, :] & (Zstf_c.std(0, keepdim=True) > 1e-6), Zstf_c / torch.clamp(Zstf_c.std(0, keepdim=True), min=1e-6), torch.zeros_like(Zstf_c))
-    X_s, Y_s, y2_s, n_s = _suffstats_from_tensors(Zstf_s, Z_sub_gls)
-    _, _, pi_sub = james_stein_sbl_from_suffstats(X_s, Y_s, y2_s, n_s, tf_idx, n_iter=0)
-    act_t = torch.tensor(active_mask, dtype=torch.bool, device=dev)
-    mean_pi = float(pi_sub[act_t].mean().item()) if act_t.any() else 0.0
-    n_eff_min = max(int(round((5.0 - 2.0 * mean_pi) * T)), int(round(120.0 - 60.0 * mean_pi)))
-    M_star = min(14, max(1, N // n_eff_min))
-
-    Z_sub_c = Z_sub - Z_sub_mean
-    act_idx_t = torch.where(act_t)[0]
-    Ga_m = int(act_idx_t.numel())
-    _, S_m, Vh_m = torch.linalg.svd(Z_sub_c[:, act_idx_t], full_matrices=False)
-    d_man, _ = gavish_donoho_rank(S_m.detach().cpu().numpy(), n_sub, Ga_m)
-    d_man = max(2, min(d_man, 12, min(n_sub, Ga_m) - 1))
-    V_man = torch.zeros((G, d_man), dtype=Z_sub.dtype, device=dev)
-    V_man[act_idx_t] = Vh_m[:d_man].T
-    coords_sub = Z_sub_c @ V_man
-    c_idx = [int(torch.argmax((coords_sub ** 2).sum(1)).item())]
-    dists = torch.cdist(coords_sub, coords_sub[c_idx[0] : c_idx[0] + 1]).squeeze(1)
-    for _ in range(M_star - 1):
-        nxt = int(torch.argmax(dists).item())
-        c_idx.append(nxt)
-        dists = torch.minimum(dists, torch.cdist(coords_sub, coords_sub[nxt : nxt + 1]).squeeze(1))
-    centers = coords_sub[c_idx]
-    D2_sub = torch.cdist(coords_sub, centers) ** 2
-    target_neff_sub = max(float(n_eff_min), float(n_sub) / max(M_star * 0.75, 1.0))
-    bw2_list = []
-    for m in range(M_star):
-        d2_m = D2_sub[:, m]
-        lo = float(torch.quantile(d2_m, 0.01).item()) + 1e-6
-        hi = float(torch.quantile(d2_m, 0.95).item()) + 1e-4
-        bw2 = 0.5 * (lo + hi)
-        for _ in range(10):
-            wm = torch.exp(-0.5 * d2_m / max(bw2, 1e-8))
-            wm = wm / torch.clamp(wm.sum(), min=1e-12)
-            if float(1.0 / torch.clamp((wm ** 2).sum(), min=1e-12).item()) < target_neff_sub:
-                lo = bw2
-            else:
-                hi = bw2
-            bw2 = 0.5 * (lo + hi)
-        bw2_list.append(max(bw2, 1e-6))
-    bw2_t = torch.tensor(bw2_list, dtype=torch.float32, device=dev)
-    del Z_sub_gls, Z_sub_c, coords_sub, D2_sub, Zstf_c, Zstf_s
-
-    is_h1_all = None
-    if compute_fdr:
-        if split_labels is not None:
-            uniq = np.unique(split_labels)
-            h1_set = set(uniq[::2])
-            is_h1_all = np.array([lbl in h1_set for lbl in split_labels], dtype=bool)
-        else:
-            is_h1_all = np.zeros(N, dtype=bool)
-            is_h1_all[rng.permutation(N)[: N // 2]] = True
-
-    # Pass 1 (if K_star > 0): accumulate U_k^T Z for structural Lava GLS
-    UtZ_f = None
-    if K_star > 0:
-        UtZ = torch.zeros((K_star, G), dtype=torch.float64, device=dev)
-        for s0 in range(0, N, chunk_size):
-            s1 = min(s0 + chunk_size, N)
-            Zb = transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=True, return_pr=False)
-            Ub = (Zb[:, ntf_t] @ V_k) / torch.clamp(S_k_scaled[None, :], min=1e-8)
-            UtZ += Ub.double().T @ Zb.double()
-            del Zb, Ub
-        UtZ_f = shrink[:, None] * UtZ.float()
-
-    # Pass 2: Single streaming accumulation of global GLS, local GLS, un-deconfounded Z (for sign + CATE-RR FDR!), and PR->CP10K perturbation!
-    XtX_g = torch.zeros((T, T), dtype=torch.float64, device=dev)
-    XtY_g = torch.zeros((T, G), dtype=torch.float64, device=dev)
-    Y2_g = torch.zeros((G,), dtype=torch.float64, device=dev)
-    sum_X = torch.zeros((T,), dtype=torch.float64, device=dev)
-    sum_Y = torch.zeros((G,), dtype=torch.float64, device=dev)
-
-    XtX_u = torch.zeros((T, T), dtype=torch.float64, device=dev)
-    XtY_u = torch.zeros((T, G), dtype=torch.float64, device=dev)
-    Y2_u = torch.zeros((G,), dtype=torch.float64, device=dev)
-    sum_Xu = torch.zeros((T,), dtype=torch.float64, device=dev)
-    sum_Yu = torch.zeros((G,), dtype=torch.float64, device=dev)
-
-    XtX_loc = torch.zeros((M_star, T, T), dtype=torch.float64, device=dev)
-    XtY_loc = torch.zeros((M_star, T, G), dtype=torch.float64, device=dev)
-    Y2_loc = torch.zeros((M_star, G), dtype=torch.float64, device=dev)
-    sum_X_loc = torch.zeros((M_star, T), dtype=torch.float64, device=dev)
-    sum_Y_loc = torch.zeros((M_star, G), dtype=torch.float64, device=dev)
-    w_sum = torch.zeros((M_star,), dtype=torch.float64, device=dev)
-    w2_sum = torch.zeros((M_star,), dtype=torch.float64, device=dev)
-
-    XtX_pr = torch.zeros((T, T), dtype=torch.float64, device=dev)
-    XtY_pr2cp = torch.zeros((T, G), dtype=torch.float64, device=dev)
-    Y2_cp = torch.zeros((G,), dtype=torch.float64, device=dev)
-    conv_num = torch.zeros((T,), dtype=torch.float64, device=dev)
-
-    if compute_fdr:
-        XtX_h1 = torch.zeros((T, T), dtype=torch.float64, device=dev)
-        XtY_h1 = torch.zeros((T, G), dtype=torch.float64, device=dev)
-        Y2_h1 = torch.zeros((G,), dtype=torch.float64, device=dev)
-        sum_X_h1 = torch.zeros((T,), dtype=torch.float64, device=dev)
-        sum_Y_h1 = torch.zeros((G,), dtype=torch.float64, device=dev)
-
-        XtX_h2 = torch.zeros((T, T), dtype=torch.float64, device=dev)
-        XtY_h2 = torch.zeros((T, G), dtype=torch.float64, device=dev)
-        Y2_h2 = torch.zeros((G,), dtype=torch.float64, device=dev)
-        sum_X_h2 = torch.zeros((T,), dtype=torch.float64, device=dev)
-        sum_Y_h2 = torch.zeros((G,), dtype=torch.float64, device=dev)
-        n_h1, n_h2 = 0, 0
-
-    for s0 in range(0, N, chunk_size):
-        s1 = min(s0 + chunk_size, N)
-        Zb, Zcpb, Zprb_tf = transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=True, return_pr=True, tf_t=tf_t)
-
-        # Accumulate EIV-deattenuated PR -> CP10K perturbation stats first and free Zcpb/Zprb_tf immediately!
-        Zpr_tf = Zprb_tf.double(); Zcp_64 = Zcpb.double()
-        XtX_pr += Zpr_tf.T @ Zpr_tf; XtY_pr2cp += Zpr_tf.T @ Zcp_64; Y2_cp += (Zcp_64 ** 2).sum(dim=0)
-        conv_num += (Zpr_tf * Zcp_64[:, tf_t]).sum(dim=0)
-        del Zcpb, Zprb_tf, Zpr_tf, Zcp_64
-
-        if K_star > 0:
-            Ub = (Zb[:, ntf_t] @ V_k) / torch.clamp(S_k_scaled[None, :], min=1e-8)
-            Z_gls_b = Zb - Ub @ UtZ_f
-            del Ub
-        else:
-            Z_gls_b = Zb
-
-        P64 = Z_gls_b[:, tf_t].double()
-        Y64 = Z_gls_b.double()
-        XtX_g += P64.T @ P64; XtY_g += P64.T @ Y64; Y2_g += (Y64 ** 2).sum(dim=0)
-        sum_X += P64.sum(dim=0); sum_Y += Y64.sum(dim=0)
-
-        Pu64 = Zb[:, tf_t].double(); Yu64 = Zb.double()
-        XtX_u += Pu64.T @ Pu64; XtY_u += Pu64.T @ Yu64; Y2_u += (Yu64 ** 2).sum(dim=0)
-        sum_Xu += Pu64.sum(dim=0); sum_Yu += Yu64.sum(dim=0)
-
-        coords_b = (Zb - Z_sub_mean) @ V_man
-        D2_b = torch.cdist(coords_b, centers) ** 2
-        W_b = torch.exp(-0.5 * D2_b / bw2_t[None, :]).double()
-        w_sum += W_b.sum(dim=0); w2_sum += (W_b ** 2).sum(dim=0)
-        for m in range(M_star):
-            wm = W_b[:, m]
-            P_w = P64 * wm[:, None]
-            XtX_loc[m] += P_w.T @ P64; XtY_loc[m] += P_w.T @ Y64
-            Y2_loc[m] += (wm[:, None] * (Y64 ** 2)).sum(dim=0)
-            sum_X_loc[m] += (wm[:, None] * P64).sum(dim=0)
-            sum_Y_loc[m] += (wm[:, None] * Y64).sum(dim=0)
-
-        # Accumulate UN-DECONFOUNDED split-half stats for exact CATE-RR (ZERO descendant collider!)
-        if compute_fdr:
-            m1 = torch.tensor(is_h1_all[s0:s1], dtype=torch.bool, device=dev)
-            m2 = ~m1
-            if m1.any():
-                P1, Y1 = Pu64[m1], Yu64[m1]
-                XtX_h1 += P1.T @ P1; XtY_h1 += P1.T @ Y1; Y2_h1 += (Y1 ** 2).sum(dim=0)
-                sum_X_h1 += P1.sum(dim=0); sum_Y_h1 += Y1.sum(dim=0)
-                n_h1 += int(m1.sum().item())
-            if m2.any():
-                P2, Y2 = Pu64[m2], Yu64[m2]
-                XtX_h2 += P2.T @ P2; XtY_h2 += P2.T @ Y2; Y2_h2 += (Y2 ** 2).sum(dim=0)
-                sum_X_h2 += P2.sum(dim=0); sum_Y_h2 += Y2.sum(dim=0)
-                n_h2 += int(m2.sum().item())
-
-    mu_X = sum_X / float(N); mu_Y = sum_Y / float(N)
-    XtX_c = XtX_g - float(N) * torch.outer(mu_X, mu_X)
-    XtY_c = XtY_g - float(N) * torch.outer(mu_X, mu_Y)
-    Y2_c = torch.clamp(Y2_g - float(N) * (mu_Y ** 2), min=0.0)
-    sd_X = torch.sqrt(torch.clamp(torch.diagonal(XtX_c) / float(N), min=1e-12))
-    inv_sd = torch.where(tf_act_t, 1.0 / sd_X, torch.zeros_like(sd_X))
-    W_glob, _, pi_glob = james_stein_sbl_from_suffstats((XtX_c * (inv_sd[:, None] * inv_sd[None, :])).float(), (XtY_c * inv_sd[:, None]).float(), Y2_c.float(), float(N), tf_idx, n_iter=2)
-
-    # Un-deconfounded global W_untr for James-Stein pi_g^2 sign stabilization
-    mu_Xu = sum_Xu / float(N); mu_Yu = sum_Yu / float(N)
-    XtX_uc = XtX_u - float(N) * torch.outer(mu_Xu, mu_Xu)
-    XtY_uc = XtY_u - float(N) * torch.outer(mu_Xu, mu_Yu)
-    Y2_uc = torch.clamp(Y2_u - float(N) * (mu_Yu ** 2), min=0.0)
-    sd_Xu = torch.sqrt(torch.clamp(torch.diagonal(XtX_uc) / float(N), min=1e-12))
-    inv_sdu = torch.where(tf_act_t, 1.0 / sd_Xu, torch.zeros_like(sd_Xu))
-    W_untr, _, _ = gcv_ridge_from_suffstats((XtX_uc * (inv_sdu[:, None] * inv_sdu[None, :])).float(), (XtY_uc * inv_sdu[:, None]).float(), Y2_uc.float(), float(N), tf_indices=tf_idx)
-
-    acc_sq = torch.zeros_like(W_glob)
-    W_local_list = []
-    for m in range(M_star):
-        ws = float(max(w_sum[m].item(), 1e-12)); w2s = float(max(w2_sum[m].item(), 1e-12))
-        n_eff_m = (ws * ws) / w2s; scale_m = n_eff_m / ws
-        mu_Xm = sum_X_loc[m] / ws; mu_Ym = sum_Y_loc[m] / ws
-        XtX_mc = (XtX_loc[m] - ws * torch.outer(mu_Xm, mu_Xm)) * scale_m
-        XtY_mc = (XtY_loc[m] - ws * torch.outer(mu_Xm, mu_Ym)) * scale_m
-        Y2_mc = torch.clamp((Y2_loc[m] - ws * (mu_Ym ** 2)) * scale_m, min=0.0)
-        Wm, _, _ = james_stein_sbl_from_suffstats((XtX_mc * (inv_sd[:, None] * inv_sd[None, :])).float(), (XtY_mc * inv_sd[:, None]).float(), Y2_mc.float(), n_eff_m, tf_idx, n_iter=2)
-        W_local_list.append(_mask_inactive_weights(Wm.detach().cpu().numpy().astype(np.float32), active_mask, tf_idx))
-        acc_sq += Wm ** 2
-
-    # Data-driven local Jacobian weight w_loc = 0.5 * math.sqrt(max(mean_pi, 0.0)) (replaces hardcoded 0.5/0.5!)
-    w_loc = 0.5 * math.sqrt(max(float(pi_glob[act_t].mean().item()) if act_t.any() else 0.0, 0.0))
-    W_rms = torch.sqrt((1.0 - w_loc) * (W_glob ** 2) + w_loc * (acc_sq / float(M_star)))
-    W_sgn = _stabilize_sign_js(W_glob, W_untr, pi_glob)
-    W_struct = (W_sgn * W_rms).detach().cpu().numpy().astype(np.float64)
-
-    # Cyclic non-Gaussian core on subsample
-    Z_sub_raw_tf = torch.tensor(Z_sub_raw[:, tf_idx], dtype=torch.float32, device=dev)
-    sd_sub_tf = Z_sub_raw_tf.std(0, keepdim=True)
-    Z_sub_raw_tf_s = torch.where(tf_act_t[None, :] & (sd_sub_tf > 1e-6), (Z_sub_raw_tf - Z_sub_raw_tf.mean(0, keepdim=True)) / torch.clamp(sd_sub_tf, min=1e-6), torch.zeros_like(Z_sub_raw_tf))
-    act_tf_vals = Z_sub_raw_tf_s[:, tf_act_t]
-    cyc_snr = 0.0
-    if act_tf_vals.shape[1] >= 2:
-        sk = (act_tf_vals ** 3).mean(0); ku = torch.clamp((act_tf_vals ** 4).mean(0), min=1.0)
-        bc_med = float(torch.median((sk ** 2 + 1.0) / ku).item()); ku_med = float(torch.median(ku).item())
-        if bc_med <= (5.0 / 9.0) and ku_med > 3.3:
-            Z_cyc_in = apply_spectral_trim(Z_sub_raw_tf_s, U_sub_k, shrink) if (K_star > 0) else Z_sub_raw_tf_s
-            W_cyc, cyc_snr = _cyclic_nongaussian_core(Z_cyc_in, dev, seed=seed)
-            if cyc_snr > 0.2:
-                tt = W_struct[:, tf_idx].copy()
-                rms_tt = max(float(np.sqrt(np.mean(tt ** 2))), 1e-8)
-                rms_c = max(float(np.sqrt(np.mean(W_cyc ** 2))), 1e-8)
-                Wc = (W_cyc / rms_c) * rms_tt
-                cyc_dir = np.tanh((np.abs(Wc) - np.abs(Wc.T)) / max(rms_tt, 1e-6))
-                tt_o = tt * (1.0 + 0.30 * cyc_snr * cyc_dir)
-                neg_fb = (Wc * Wc.T) < 0
-                a_nf = 0.45 * cyc_snr
-                tt_f = np.where(neg_fb, (1.0 - a_nf) * tt_o + a_nf * Wc, tt_o)
-                np.fill_diagonal(tt_f, 0.0)
-                W_struct[:, tf_idx] = tt_f
-
-    if prior_weights is not None:
-        pw = np.maximum(np.asarray(prior_weights, dtype=np.float64), 0.0)
-        pw_norm = (1.0 + pw) / np.maximum(np.mean(1.0 + pw, axis=0, keepdims=True), 1e-8)
-        W_struct = W_struct * pw_norm
-
-    W_struct = _mask_inactive_weights(W_struct, active_mask, tf_idx)
-
-    # EIV-deattenuated PR -> CP10K perturbation model
-    W_p2c, _, _ = gcv_ridge_from_suffstats(XtX_pr.float(), XtY_pr2cp.float(), Y2_cp.float(), float(N), tf_indices=tf_idx)
-    conv_pc = torch.clamp((conv_num / float(N)).float(), min=0.25) if kappa > 0.5 else torch.ones(T, device=dev)
-    W_pert = _mask_inactive_weights((W_p2c * conv_pc[:, None]).detach().cpu().numpy().astype(np.float32), active_mask, tf_idx)
-
-    # Exact Streaming CATE-RR (Tukey Biweight IRLS) Mirror e-BH!
-    fdr_out = None
-    if compute_fdr and n_h1 >= 20 and n_h2 >= 20:
-        mu_X1 = sum_X_h1 / float(n_h1); mu_Y1 = sum_Y_h1 / float(n_h1)
-        XtX_1c = XtX_h1 - float(n_h1) * torch.outer(mu_X1, mu_X1)
-        XtY_1c = XtY_h1 - float(n_h1) * torch.outer(mu_X1, mu_Y1)
-        Y2_1c = torch.clamp(Y2_h1 - float(n_h1) * (mu_Y1 ** 2), min=0.0)
-        sd1 = torch.sqrt(torch.clamp(torch.diagonal(XtX_1c) / float(n_h1), min=1e-12))
-        isd1 = torch.where(tf_act_t, 1.0 / sd1, torch.zeros_like(sd1))
-        G1, _, _ = gcv_ridge_from_suffstats((XtX_1c * (isd1[:, None] * isd1[None, :])).float(), (XtY_1c * isd1[:, None]).float(), Y2_1c.float(), float(n_h1), tf_indices=tf_idx)
-
-        mu_X2 = sum_X_h2 / float(n_h2); mu_Y2 = sum_Y_h2 / float(n_h2)
-        XtX_2c = XtX_h2 - float(n_h2) * torch.outer(mu_X2, mu_X2)
-        XtY_2c = XtY_h2 - float(n_h2) * torch.outer(mu_X2, mu_Y2)
-        Y2_2c = torch.clamp(Y2_h2 - float(n_h2) * (mu_Y2 ** 2), min=0.0)
-        sd2 = torch.sqrt(torch.clamp(torch.diagonal(XtX_2c) / float(n_h2), min=1e-12))
-        isd2 = torch.where(tf_act_t, 1.0 / sd2, torch.zeros_like(sd2))
-        G2, _, _ = gcv_ridge_from_suffstats((XtX_2c * (isd2[:, None] * isd2[None, :])).float(), (XtY_2c * isd2[:, None]).float(), Y2_2c.float(), float(n_h2), tf_indices=tf_idx)
-
-        # Per-half orthogonal residual sketches from Z_sub (disjoint half-1 vs half-2 cells!)
-        sub_h1_mask = is_h1_all[sub_idx]
-        Z_sub_1 = Z_sub[torch.tensor(sub_h1_mask, dtype=torch.bool, device=dev)]
-        Z_sub_2 = Z_sub[torch.tensor(~sub_h1_mask, dtype=torch.bool, device=dev)]
-        W1 = _cate_rr_deconfound_gamma(G1, Z_sub_1, tf_idx, non_tf_idx) if Z_sub_1.shape[0] > T + 10 else G1
-        W2 = _cate_rr_deconfound_gamma(G2, Z_sub_2, tf_idx, non_tf_idx) if Z_sub_2.shape[0] > T + 10 else G2
-
-        W1_np = _mask_inactive_weights(W1.cpu().numpy(), active_mask, tf_idx)
-        W2_np = _mask_inactive_weights(W2.cpu().numpy(), active_mask, tf_idx)
-        fdr_out = mirror_fdr_ebh(W1_np, W2_np, tf_idx, prior_weights=prior_weights, alpha=fdr_alpha)
-
-    Z_sub_raw_t = torch.tensor(Z_sub_raw, dtype=torch.float32, device=dev)
-    Xtx_s, Xty_s, y2_s, ns_ = _suffstats_from_tensors(Z_sub_raw_t[:, tf_t], Z_sub_raw_t)
-    W_s_r, _, _ = gcv_ridge_from_suffstats(Xtx_s, Xty_s, y2_s, ns_, tf_indices=tf_idx)
-    R1_sub = Z_sub_raw_t - Z_sub_raw_t[:, tf_t] @ W_s_r
-    epi_info = _fit_cv_epistasis_head(Z_sub_raw_t[:, tf_t], R1_sub, W_pert, tf_idx, dev, seed=seed)
-
-    return {
-        "W": W_struct.astype(np.float32),
-        "W_pert": W_pert,
-        "W_local": W_local_list,
-        "manifold_basis": V_man.detach().cpu().numpy().astype(np.float32),
-        "manifold_centers": centers.detach().cpu().numpy().astype(np.float32),
-        "manifold_bw2": bw2_t.detach().cpu().numpy().astype(np.float32),
-        "Z_log_cloud": Z_sub_raw[: min(n_sub, 512)].copy(),
-        "sd_log": transform.std_log.astype(np.float32),
-        "active_mask": active_mask.copy(),
-        "K_conf": K_star,
-        "M_states": M_star,
-        "kappa_shot": kappa,
-        "rho_lib": round(transform.rho_lib, 4),
-        "cyc_snr": round(cyc_snr, 3),
-        "epi_info": epi_info,
-        "fdr": fdr_out,
-    }
 
 
 def fit_nomos_core(
@@ -889,7 +722,10 @@ def fit_nomos_core(
     seed: int = 42,
     chunk_size: int = 8192,
 ) -> dict:
-    """Fit unified nomos v1.2.0 causal GRN model on dense or sparse array X (N x G)."""
+    """
+    Fit unified nomos v1.3.0 causal GRN model on dense or sparse array X (N x G).
+    Uses ONE single chunked-Gram mathematical estimator at every sample size N.
+    """
     t0 = time.perf_counter()
     X = ensure_sliceable(X)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
@@ -905,195 +741,353 @@ def fit_nomos_core(
     transform = StreamingCanonicalTransform(chunk_size=chunk_size, seed=seed).fit(X, tf_indices=tf_idx, device=dev)
     kappa = transform.kappa_shot
     active_mask = transform.active_mask
-
-    if N > 32768 and pseudotime is None:
-        out = _fit_streaming_large_n(
-            X, tf_idx, transform, dev, seed, compute_fdr, fdr_alpha, prior_weights, split_labels, chunk_size=chunk_size
-        )
-        out["time_s"] = time.perf_counter() - t0
-        out["transform"] = transform
-        return out
-
-    # In-memory exact path
-    Z_raw_np, Z_cp_np, Z_pr_np = transform.transform_chunk(X, 0, N, apply_copula=False, return_pr=True)
-    if kappa < 0.999:
-        transform.copula_mapper = StreamingCopulaMapper().fit(Z_raw_np, active_mask)
-        Z_cop_np = copula_normal_score(Z_raw_np, active_mask=active_mask)
-        Z_canon_np = (kappa * Z_raw_np + (1.0 - kappa) * Z_cop_np).astype(np.float32)
-    else:
-        Z_canon_np = Z_raw_np
+    if not np.any(active_mask):
+        warnings.warn("All genes have zero variance; returning zero GRN weights.", UserWarning, stacklevel=2)
+        Z0 = np.zeros((T, G), dtype=np.float32)
+        return {
+            "W": Z0, "W_pert": Z0.copy(), "W_local": [Z0.copy()],
+            "manifold_basis": None, "manifold_centers": None, "manifold_bw2": None,
+            "Z_log_cloud": np.zeros((0, G), dtype=np.float32),
+            "sd_log": transform.std_log.astype(np.float32), "active_mask": active_mask.copy(),
+            "K_conf": 0, "M_states": 1, "kappa_shot": round(kappa, 4), "rho_lib": round(transform.rho_lib, 4),
+            "lam_cyc": 0.0,
+            "epi_info": {"R_epi": 0, "gamma_epi": 0.0, "V_tf": None, "iu": None, "ju": None, "mu_th": None, "mu_p": None, "proj": None, "C": None, "r2_val": 0.0},
+            "fdr": None, "time_s": time.perf_counter() - t0, "transform": transform,
+        }
 
     non_tf_mask = np.ones(G, dtype=bool)
     non_tf_mask[tf_idx] = False
     non_tf_idx = np.where(non_tf_mask & active_mask)[0]
-
-    Z = torch.tensor(Z_canon_np, dtype=torch.float32, device=dev)
     tf_t = torch.tensor(tf_idx, dtype=torch.long, device=dev)
+    ntf_t = torch.tensor(non_tf_idx, dtype=torch.long, device=dev)
+    act_t = torch.tensor(active_mask, dtype=torch.bool, device=dev)
     tf_act_t = torch.tensor(active_mask[tf_idx], dtype=torch.bool, device=dev)
 
-    # 1. Non-TF-Anchored Soft Lava Spectral Whitening (for structural GRN)
-    U_k, shrink, K_star = None, None, 0
-    if len(non_tf_idx) >= max(20, T // 2):
-        ntf_t = torch.tensor(non_tf_idx, dtype=torch.long, device=dev)
-        U_k, shrink, K_star = lava_spectral_trim_operator(Z[:, ntf_t])
-        Z_gls = apply_spectral_trim(Z, U_k, shrink)
-    else:
-        Z_gls = Z
+    # Split assignment for Mirror e-BH (independent of chunking!)
+    is_h1_all = None
+    if compute_fdr and N >= 4:
+        if split_labels is not None:
+            uniq = np.unique(split_labels)
+            h1_set = set(uniq[::2])
+            is_h1_all = np.array([lbl in h1_set for lbl in split_labels], dtype=bool)
+        else:
+            rng_sp = np.random.default_rng(seed)
+            is_h1_all = np.zeros(N, dtype=bool)
+            is_h1_all[rng_sp.permutation(N)[: N // 2]] = True
 
-    Z_tf_c = Z_gls[:, tf_t] - Z_gls[:, tf_t].mean(0, keepdim=True)
-    Z_tf_sd = Z_tf_c.std(0, keepdim=True)
-    Phi_tf = torch.where(tf_act_t[None, :] & (Z_tf_sd > 1e-6), Z_tf_c / torch.clamp(Z_tf_sd, min=1e-6), torch.zeros_like(Z_tf_c))
+    # ------------------------------------------------------------------
+    # PASS 1: Exact full-N (G x G) Gram matrices (full, h1, h2) + exact centered
+    #         perturbation sufficient statistics + full-N TF array (N x T on CPU).
+    #         ZERO subsampling at any N!
+    # ------------------------------------------------------------------
+    sum_Z = torch.zeros(G, dtype=torch.float64, device=dev)
+    G_raw = torch.zeros((G, G), dtype=torch.float64, device=dev)
 
-    # 2. Global + Multi-Scale Local Cell-State Jacobians via Batched Leave-Self-Out GCV + Smooth James-Stein SBL-ARD
-    XtX_g, XtY_g, Y2_g, n_g = _suffstats_from_tensors(Phi_tf, Z_gls)
-    W_glob, r2_glob, pi_glob = james_stein_sbl_from_suffstats(XtX_g, XtY_g, Y2_g, n_g, tf_idx, n_iter=2)
-    act_t = torch.tensor(active_mask, dtype=torch.bool, device=dev)
-    mean_pi = float(pi_glob[act_t].mean().item()) if act_t.any() else 0.0
-    n_eff_min = max(int(round((5.0 - 2.0 * mean_pi) * T)), int(round(120.0 - 60.0 * mean_pi)))
-    M_star = min(14, max(1, N // n_eff_min))
+    sum_pin = torch.zeros(T, dtype=torch.float64, device=dev)
+    sum_pout = torch.zeros(G, dtype=torch.float64, device=dev)
+    XtX_pr = torch.zeros((T, T), dtype=torch.float64, device=dev)
+    XtY_pr = torch.zeros((T, G), dtype=torch.float64, device=dev)
+    Y2_pout = torch.zeros(G, dtype=torch.float64, device=dev)
+    conv_xy = torch.zeros(T, dtype=torch.float64, device=dev)
 
-    # Un-deconfounded collider-free W_untr for James-Stein pi_g^2 sign stabilization
-    XtX_u, XtY_u, Y2_u, n_u = _suffstats_from_tensors(Z[:, tf_t], Z)
-    W_untr, _, _ = gcv_ridge_from_suffstats(XtX_u, XtY_u, Y2_u, n_u, tf_indices=tf_idx)
+    if is_h1_all is not None:
+        sum_h1 = torch.zeros(G, dtype=torch.float64, device=dev)
+        G_h1_raw = torch.zeros((G, G), dtype=torch.float64, device=dev)
+        sum_h2 = torch.zeros(G, dtype=torch.float64, device=dev)
+        G_h2_raw = torch.zeros((G, G), dtype=torch.float64, device=dev)
+        n_h1, n_h2 = 0, 0
 
-    W_local_list = []
+    cloud_idx = np.linspace(0, N - 1, min(N, 512), dtype=int)
+    cloud_set = set(cloud_idx.tolist())
+    cloud_rows = []
+
+    for s0 in range(0, N, chunk_size):
+        s1 = min(s0 + chunk_size, N)
+        Zb, Zpin_tf, Zpout = transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=True, return_pert=True, tf_t=tf_t)
+
+        # Centered perturbation stats (continuous across kappa in [0, 1]!)
+        pin64 = Zpin_tf.double()
+        pout64 = Zpout.double()
+        sum_pin += pin64.sum(dim=0)
+        sum_pout += pout64.sum(dim=0)
+        XtX_pr += pin64.T @ pin64
+        XtY_pr += pin64.T @ pout64
+        Y2_pout += (pout64 ** 2).sum(dim=0)
+        conv_xy += (pin64 * pout64[:, tf_t]).sum(dim=0)
+        del Zpin_tf, Zpout, pin64, pout64
+
+        # Collect evenly spaced 512-cell baseline cloud identically at all N
+        loc_c = [i - s0 for i in range(s0, s1) if i in cloud_set]
+        if loc_c:
+            cloud_rows.append(Zb[loc_c].detach().cpu().numpy())
+
+        if is_h1_all is not None:
+            m1 = torch.tensor(is_h1_all[s0:s1], dtype=torch.bool, device=dev)
+            if m1.any():
+                Z1 = Zb[m1]
+                sum_h1 += Z1.double().sum(dim=0)
+                G_h1_raw += (Z1.T @ Z1).double()
+                n_h1 += int(m1.sum().item())
+            m2 = ~m1
+            if m2.any():
+                Z2 = Zb[m2]
+                sum_h2 += Z2.double().sum(dim=0)
+                G_h2_raw += (Z2.T @ Z2).double()
+                n_h2 += int(m2.sum().item())
+        else:
+            sum_Z += Zb.double().sum(dim=0)
+            G_raw += (Zb.T @ Zb).double()
+        del Zb
+
+    if is_h1_all is not None:
+        sum_Z = sum_h1 + sum_h2
+        G_raw = G_h1_raw + G_h2_raw
+    mu_Z = sum_Z / float(N)
+    G_full = G_raw - float(N) * torch.outer(mu_Z, mu_Z)
+    G_full = 0.5 * (G_full + G_full.T)
+
+    # 1. Exact full-N Lava spectral whitening & global structural GRN from G_full
+    G_gls, V_k, S_k, shrink_lava, UtZ_scaled, K_star = _lava_from_gram(G_full, N, non_tf_idx)
+    G_gls_tt = 0.5 * (G_gls[tf_t][:, tf_t] + G_gls[tf_t][:, tf_t].T).double()
+    sd_tf_gls = torch.sqrt(torch.clamp(torch.diagonal(G_gls_tt) / float(N), min=0.0))
+    inv_sd_gls = torch.where(tf_act_t & (sd_tf_gls > 1e-6), 1.0 / torch.clamp(sd_tf_gls, min=1e-6), torch.zeros_like(sd_tf_gls))
+    XtX_g = (G_gls_tt * (inv_sd_gls[:, None] * inv_sd_gls[None, :])).float()
+    XtY_g = (G_gls[tf_t, :].double() * inv_sd_gls[:, None]).float()
+    Y2_g = torch.clamp(torch.diagonal(G_gls), min=0.0).float()
+    W_glob, r2_glob, pi_glob = sbl_ard_from_suffstats(XtX_g, XtY_g, Y2_g, float(N), tf_idx)
+
+    # Also exact un-deconfounded W_r2r on Z_canon for epistasis 1st-order residual
+    G_tt_can = 0.5 * (G_full[tf_t][:, tf_t] + G_full[tf_t][:, tf_t].T).float()
+    W_r2r, _, _ = gcv_ridge_from_suffstats(G_tt_can, G_full[tf_t, :].float(), torch.clamp(torch.diagonal(G_full), min=0.0).float(), float(N), tf_indices=tf_idx)
+
+    # 2. Exact full-N Manifold PCA & Local Cell-State Jacobians (NO M_star >= 2 split, NO 0.5*sqrt(pi) magic!)
+    act_idx_t = torch.where(act_t)[0]
+    Ga_m = int(act_idx_t.numel())
+    n_eff_min = max(4 * T, 60)
+    M_star = max(1, min(int(N // n_eff_min), 12))
+
     V_man_np, centers_np, bw2_np = None, None, None
-    if M_star >= 2:
-        Zc = Z - Z.mean(0, keepdim=True)
-        act_idx_t = torch.where(act_t)[0]
-        Ga_m = int(act_idx_t.numel())
-        _, S_m, Vh_m = torch.linalg.svd(Zc[:, act_idx_t], full_matrices=False)
+    W_local_list = []
+
+    if Ga_m >= 2 and M_star >= 1:
+        G_act = G_full[act_idx_t][:, act_idx_t].double()
+        G_act = 0.5 * (G_act + G_act.T)
+        ev_m, V_m = torch.linalg.eigh(G_act)
+        ev_m = torch.clamp(ev_m.flip(0), min=0.0)
+        V_m = V_m.flip(1)
+        S_m = torch.sqrt(ev_m[: min(N, Ga_m)])
         d_man, _ = gavish_donoho_rank(S_m.detach().cpu().numpy(), N, Ga_m)
-        d_man = max(2, min(d_man, 12, min(N, Ga_m) - 1))
-        V_man = torch.zeros((G, d_man), dtype=Z.dtype, device=dev)
-        V_man[act_idx_t] = Vh_m[:d_man].T
-        coords = Zc @ V_man
-        c_idx = [int(torch.argmax((coords ** 2).sum(1)).item())]
-        dists = torch.cdist(coords, coords[c_idx[0] : c_idx[0] + 1]).squeeze(1)
+        d_man = max(1, min(d_man if d_man > 0 else 2, min(N, Ga_m) - 1, 16))
+        V_man = torch.zeros((G, d_man), dtype=torch.float32, device=dev)
+        V_man[act_idx_t] = V_m[:, :d_man].float()
+
+        # Exact full-N manifold coordinates (N x d_man <= 64 MB even at N = 1,000,000!)
+        coords_all = np.empty((N, d_man), dtype=np.float32)
+        mu_Z_f = mu_Z.float()
+        for s0 in range(0, N, chunk_size):
+            s1 = min(s0 + chunk_size, N)
+            Zb = transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=True, return_pert=False)
+            coords_all[s0:s1] = ((Zb - mu_Z_f[None, :]) @ V_man).detach().cpu().numpy()
+            del Zb
+
+        coords_t = torch.from_numpy(coords_all).to(dev)
+        # Initialize centroids from central medoid + farthest-point, then refine with 5 Lloyd k-means steps
+        # so cell-state landmarks represent real cell populations rather than extreme outliers!
+        med_idx = int(torch.argmin((coords_t ** 2).sum(1)).item())
+        c_idx = [med_idx]
+        dists = torch.cdist(coords_t, coords_t[med_idx : med_idx + 1]).squeeze(1)
         for _ in range(M_star - 1):
             nxt = int(torch.argmax(dists).item())
             c_idx.append(nxt)
-            dists = torch.minimum(dists, torch.cdist(coords, coords[nxt : nxt + 1]).squeeze(1))
-        centers = coords[c_idx]
-        D2 = torch.cdist(coords, centers) ** 2
-        target_neff = max(float(n_eff_min), float(N) / max(M_star * 0.75, 1.0))
-        acc_sq = torch.zeros_like(W_glob)
+            dists = torch.minimum(dists, torch.cdist(coords_t, coords_t[nxt : nxt + 1]).squeeze(1))
+        centers = coords_t[c_idx].clone()
+        if M_star > 1:
+            for _ in range(5):
+                assign = torch.argmin(torch.cdist(coords_t, centers), dim=1)
+                for m in range(M_star):
+                    mask_m = assign == m
+                    if mask_m.any():
+                        centers[m] = coords_t[mask_m].mean(dim=0)
+        target_neff = max(float(n_eff_min), float(N) / float(M_star))
+
+        # Exact Kish-ESS bandwidth bisection with auto-expanding bracket (never saturates!)
         bw2_list = []
         for m in range(M_star):
-            d2_m = D2[:, m]
-            lo = float(torch.quantile(d2_m, 0.01).item()) + 1e-6
-            hi = float(torch.quantile(d2_m, 0.95).item()) + 1e-4
-            bw2 = 0.5 * (lo + hi)
-            for _ in range(10):
-                wm = torch.exp(-0.5 * d2_m / max(bw2, 1e-8))
+            d2_m = ((coords_t - centers[m : m + 1]) ** 2).sum(dim=1)
+            d2_med = max(float(torch.median(d2_m).item()), 1e-6)
+            lo, hi = d2_med * 1e-3, d2_med * 10.0
+            for _ in range(8):
+                wm_h = torch.exp(-0.5 * d2_m / hi)
+                wm_h = wm_h / torch.clamp(wm_h.sum(), min=1e-12)
+                if float(1.0 / torch.clamp((wm_h ** 2).sum(), min=1e-12).item()) >= target_neff or hi > 1e12:
+                    break
+                hi *= 4.0
+            for _ in range(16):
+                mid = 0.5 * (lo + hi)
+                wm = torch.exp(-0.5 * d2_m / max(mid, 1e-12))
                 wm = wm / torch.clamp(wm.sum(), min=1e-12)
                 if float(1.0 / torch.clamp((wm ** 2).sum(), min=1e-12).item()) < target_neff:
-                    lo = bw2
+                    lo = mid
                 else:
-                    hi = bw2
-                bw2 = 0.5 * (lo + hi)
-            bw2_list.append(max(bw2, 1e-6))
-            wm = torch.exp(-0.5 * d2_m / max(bw2, 1e-8))
-            wm = wm / torch.clamp(wm.sum(), min=1e-12)
-            XtX_m, XtY_m, Y2_m, n_m = _suffstats_from_tensors(Phi_tf, Z_gls, weights=wm)
-            Wm, _, _ = james_stein_sbl_from_suffstats(XtX_m, XtY_m, Y2_m, n_m, tf_idx, n_iter=2)
+                    hi = mid
+            bw2_list.append(max(0.5 * (lo + hi), 1e-8))
+        bw2_t = torch.tensor(bw2_list, dtype=torch.float32, device=dev)
+        del coords_t, dists
+
+        # PASS 2: Accumulate exact full-N local weighted sufficient statistics for all M_star states
+        XtX_loc = torch.zeros((M_star, T, T), dtype=torch.float64, device=dev)
+        XtY_loc = torch.zeros((M_star, T, G), dtype=torch.float64, device=dev)
+        Y2_loc = torch.zeros((M_star, G), dtype=torch.float64, device=dev)
+        sum_X_loc = torch.zeros((M_star, T), dtype=torch.float64, device=dev)
+        sum_Y_loc = torch.zeros((M_star, G), dtype=torch.float64, device=dev)
+        w_sum = torch.zeros(M_star, dtype=torch.float64, device=dev)
+        w2_sum = torch.zeros(M_star, dtype=torch.float64, device=dev)
+
+        for s0 in range(0, N, chunk_size):
+            s1 = min(s0 + chunk_size, N)
+            Zb = transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=True, return_pert=False)
+            Zb_c = Zb - mu_Z_f[None, :]
+            if K_star > 0:
+                Ub = (Zb_c[:, ntf_t] @ V_k) / S_k[None, :]
+                Z_gls_b = Zb_c - Ub @ UtZ_scaled
+                del Ub
+            else:
+                Z_gls_b = Zb_c
+            P32 = Z_gls_b[:, tf_t]
+            Y32 = Z_gls_b
+            cb = torch.from_numpy(coords_all[s0:s1]).to(dev)
+            D2_b = torch.cdist(cb, centers) ** 2
+            W_b = torch.exp(-0.5 * D2_b / bw2_t[None, :])
+            w_sum += W_b.double().sum(dim=0)
+            w2_sum += (W_b.double() ** 2).sum(dim=0)
+            sum_X_loc += (W_b.T @ P32).double()
+            sum_Y_loc += (W_b.T @ Y32).double()
+            Y2_loc += (W_b.T @ (Y32 ** 2)).double()
+            for m in range(M_star):
+                P_w = P32 * W_b[:, m : m + 1]
+                XtX_loc[m] += (P_w.T @ P32).double()
+                XtY_loc[m] += (P_w.T @ Y32).double()
+            del Zb, Zb_c, Z_gls_b, P32, Y32, cb, D2_b, W_b
+
+        for m in range(M_star):
+            ws = float(max(w_sum[m].item(), 1e-12))
+            w2s = float(max(w2_sum[m].item(), 1e-12))
+            n_eff_m = (ws * ws) / w2s
+            scale_m = n_eff_m / ws
+            mu_Xm = sum_X_loc[m] / ws
+            mu_Ym = sum_Y_loc[m] / ws
+            XtX_mc = (XtX_loc[m] - ws * torch.outer(mu_Xm, mu_Xm)) * scale_m
+            XtY_mc = (XtY_loc[m] - ws * torch.outer(mu_Xm, mu_Ym)) * scale_m
+            Y2_mc = torch.clamp((Y2_loc[m] - ws * (mu_Ym ** 2)) * scale_m, min=0.0)
+            Wm, _, _ = gcv_ridge_from_suffstats(
+                (XtX_mc * (inv_sd_gls[:, None] * inv_sd_gls[None, :])).float(),
+                (XtY_mc * inv_sd_gls[:, None]).float(),
+                Y2_mc.float(),
+                n_eff_m,
+                tf_indices=None,
+            )
             W_local_list.append(_mask_inactive_weights(Wm.detach().cpu().numpy().astype(np.float32), active_mask, tf_idx))
-            acc_sq += Wm ** 2
-        # Data-driven local Jacobian weight w_loc = 0.5 * math.sqrt(max(mean_pi, 0.0)) (eliminates hardcoded 0.5/0.5!)
-        w_loc = 0.5 * math.sqrt(max(mean_pi, 0.0))
-        W_rms = torch.sqrt((1.0 - w_loc) * (W_glob ** 2) + w_loc * (acc_sq / float(M_star)))
-        W_sgn = _stabilize_sign_js(W_glob, W_untr, pi_glob)
-        W_struct = (W_sgn * W_rms).detach().cpu().numpy().astype(np.float64)
+
+        # Pure coherent global structural matrix W_glob (local cell-state Jacobians stored cleanly in state_weights!)
+        W_struct = W_glob.detach().cpu().numpy().astype(np.float64)
         V_man_np = V_man.detach().cpu().numpy().astype(np.float32)
         centers_np = centers.detach().cpu().numpy().astype(np.float32)
-        bw2_np = np.asarray(bw2_list, dtype=np.float32)
+        bw2_np = bw2_t.detach().cpu().numpy().astype(np.float32)
     else:
-        W_sgn = _stabilize_sign_js(W_glob, W_untr, pi_glob)
-        W_struct = (W_sgn * torch.abs(W_glob)).detach().cpu().numpy().astype(np.float64)
+        W_struct = W_glob.detach().cpu().numpy().astype(np.float64)
         W_local_list = [_mask_inactive_weights(W_struct.astype(np.float32), active_mask, tf_idx)]
 
-    # 3. Sarle (5/9) Bimodality-Gated Self-Stopping Cyclic Non-Gaussian Flow
-    Z_raw_tf = torch.tensor(Z_raw_np[:, tf_idx], dtype=torch.float32, device=dev)
-    sd_rtf = Z_raw_tf.std(0, keepdim=True)
-    Z_raw_tf_s = torch.where(
-        tf_act_t[None, :] & (sd_rtf > 1e-6),
-        (Z_raw_tf - Z_raw_tf.mean(0, keepdim=True)) / torch.clamp(sd_rtf, min=1e-6),
-        torch.zeros_like(Z_raw_tf),
-    )
-    act_tf_vals = Z_raw_tf_s[:, tf_act_t]
-    cyc_snr = 0.0
-    if act_tf_vals.shape[1] >= 2:
-        sk = (act_tf_vals ** 3).mean(0)
-        ku = torch.clamp((act_tf_vals ** 4).mean(0), min=1.0)
-        bc_med = float(torch.median((sk ** 2 + 1.0) / ku).item())
-        ku_med = float(torch.median(ku).item())
-        if bc_med <= (5.0 / 9.0) and ku_med > 3.3:
-            Z_cyc_in = apply_spectral_trim(Z_raw_tf_s, U_k, shrink) if (U_k is not None) else Z_raw_tf_s
-            W_cyc, cyc_snr = _cyclic_nongaussian_core(Z_cyc_in, dev, seed=seed)
-            if cyc_snr > 0.2:
-                tt = W_struct[:, tf_idx].copy()
-                rms_tt = max(float(np.sqrt(np.mean(tt ** 2))), 1e-8)
-                rms_c = max(float(np.sqrt(np.mean(W_cyc ** 2))), 1e-8)
-                Wc = (W_cyc / rms_c) * rms_tt
-                cyc_dir = np.tanh((np.abs(Wc) - np.abs(Wc.T)) / max(rms_tt, 1e-6))
-                tt_o = tt * (1.0 + 0.30 * cyc_snr * cyc_dir)
-                neg_fb = (Wc * Wc.T) < 0
-                a_nf = 0.45 * cyc_snr
-                tt_f = np.where(neg_fb, (1.0 - a_nf) * tt_o + a_nf * Wc, tt_o)
-                np.fill_diagonal(tt_f, 0.0)
-                W_struct[:, tf_idx] = tt_f
+    # 3. Unconditional Full-TF Cyclic Non-Gaussian Flow (smooth BIC * stability blend — ZERO hard cutoffs!)
+    # Use pre-copula standardized TF states for non-Gaussian cyclic identifiability (copula Gaussianizes marginals!)
+    Z_tf_cyc = np.empty((N, T), dtype=np.float32)
+    mu_Z_f = mu_Z.float()
+    UtZ_tf = UtZ_scaled[:, tf_t] if K_star > 0 else None
+    for s0 in range(0, N, chunk_size):
+        s1 = min(s0 + chunk_size, N)
+        Zb_raw = transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=False, return_pert=False)
+        if K_star > 0:
+            Zb_can = transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=True, return_pert=False)
+            Ub = ((Zb_can - mu_Z_f[None, :])[:, ntf_t] @ V_k) / S_k[None, :]
+            Z_tf_cyc[s0:s1] = (Zb_raw[:, tf_t] - Ub @ UtZ_tf).detach().cpu().numpy()
+            del Zb_can, Ub
+        else:
+            Z_tf_cyc[s0:s1] = Zb_raw[:, tf_t].detach().cpu().numpy()
+        del Zb_raw
 
-    # 4. Optional Multi-Window Distributional Weak-Form Trajectory Flux
+    W_cyc, lam_cyc = _cyclic_nongaussian_core(Z_tf_cyc, active_mask[tf_idx], dev, seed=seed)
+    if lam_cyc > 0.0:
+        tt = W_struct[:, tf_idx].copy()
+        rms_tt = max(float(np.sqrt(np.mean(tt ** 2))), 1e-8)
+        rms_c = max(float(np.sqrt(np.mean(W_cyc ** 2))), 1e-8)
+        Wc = (W_cyc / rms_c) * rms_tt
+        tt_f = (1.0 - lam_cyc) * tt + lam_cyc * Wc
+        np.fill_diagonal(tt_f, 0.0)
+        W_struct[:, tf_idx] = tt_f
+
+    # 4. Optional Affine-Invariant Weak-Form Trajectory ODE Drift (runs at ANY N, zero magic weights!)
     if pseudotime is not None:
         pt_raw = np.asarray(pseudotime, dtype=np.float64)
         valid = np.isfinite(pt_raw)
-        if valid.sum() >= max(40, 2 * T) and float(np.std(pt_raw[valid])) > 1e-6:
+        Nv = int(valid.sum())
+        if Nv >= 8 and float(np.std(pt_raw[valid])) > 1e-8:
             pt_v = pt_raw[valid]
-            Z_v = Z_gls[torch.tensor(valid, device=dev)]
-            Phi_v = Phi_tf[torch.tensor(valid, device=dev)]
-            Nv = Z_v.shape[0]
-            order = torch.argsort(torch.tensor(pt_v, dtype=torch.float32, device=dev))
-            Z_ord = Z_v[order]
-            Phi_ord = Phi_v[order]
-            pt_ord = np.sort(pt_v)
-            n_win = max(6, min(16, int(round(math.sqrt(Nv) / 2.0))))
-            splits = torch.chunk(torch.arange(Nv, device=dev), n_win)
-            mu_w = torch.stack([Z_ord[s].mean(0) for s in splits], dim=0)
-            sd_w = torch.stack([Z_ord[s].std(0) for s in splits], dim=0)
-            phi_w = torch.stack([Phi_ord[s].mean(0) for s in splits], dim=0)
-            t_w = np.array([pt_ord[s.cpu().numpy()].mean() for s in splits])
-            dt_w = torch.tensor(np.maximum(np.diff(t_w), 1e-3), dtype=torch.float32, device=dev)[:, None]
+            pt_min, pt_max = float(np.min(pt_v)), float(np.max(pt_v))
+            pt_norm = (pt_v - pt_min) / max(pt_max - pt_min, 1e-12)  # dimensionless [0, 1] -> affine-invariant!
+            n_win = max(4, min(int(round(math.sqrt(Nv))), Nv // 4))
+            # Assign each valid cell to quantile windows in O(N log N) without holding N x G in memory
+            val_idx = np.where(valid)[0]
+            order = val_idx[np.argsort(pt_norm, kind="mergesort")]
+            win_id = np.full(N, -1, dtype=np.int32)
+            splits = np.array_split(order, n_win)
+            t_w = np.empty(n_win, dtype=np.float64)
+            cnt_w = np.empty(n_win, dtype=np.float64)
+            for wi, s_idx in enumerate(splits):
+                win_id[s_idx] = wi
+                t_w[wi] = float(np.mean((pt_raw[s_idx] - pt_min) / max(pt_max - pt_min, 1e-12)))
+                cnt_w[wi] = float(len(s_idx))
+
+            mu_w = torch.zeros((n_win, G), dtype=torch.float64, device=dev)
+            mu_Z_f = mu_Z.float()
+            for s0 in range(0, N, chunk_size):
+                s1 = min(s0 + chunk_size, N)
+                wid = win_id[s0:s1]
+                if not np.any(wid >= 0):
+                    continue
+                Zb = transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=True, return_pert=False)
+                Zb_c = Zb - mu_Z_f[None, :]
+                if K_star > 0:
+                    Ub = (Zb_c[:, ntf_t] @ V_k) / S_k[None, :]
+                    Z_gls_b = Zb_c - Ub @ UtZ_scaled
+                    del Ub
+                else:
+                    Z_gls_b = Zb_c
+                wid_t = torch.tensor(wid, dtype=torch.long, device=dev)
+                for wi in range(n_win):
+                    mw = wid_t == wi
+                    if mw.any():
+                        mu_w[wi] += Z_gls_b[mw].double().sum(dim=0)
+                del Zb, Zb_c, Z_gls_b
+
+            mu_w = (mu_w / torch.tensor(np.maximum(cnt_w, 1.0), dtype=torch.float64, device=dev)[:, None]).float()
+            dt_w = torch.tensor(np.maximum(np.diff(t_w), 1.0 / (10.0 * n_win)), dtype=torch.float32, device=dev)[:, None]
             dmu = (mu_w[1:] - mu_w[:-1]) / dt_w
-            dsd = (sd_w[1:] - sd_w[:-1]) / dt_w
-            phi_mid = 0.5 * (phi_w[:-1] + phi_w[1:])
-            phi_mid_n = (phi_mid - phi_mid.mean(0, keepdim=True)) / torch.clamp(phi_mid.std(0, keepdim=True), min=1e-4)
-            dmu_n = (dmu - dmu.mean(0, keepdim=True)) / torch.clamp(dmu.std(0, keepdim=True), min=1e-4)
-            XtX_o, XtY_o, Y2_o, n_o = _suffstats_from_tensors(phi_mid_n, dmu_n)
-            W_ode, _, _ = gcv_ridge_from_suffstats(XtX_o, XtY_o, Y2_o, n_o, tf_indices=tf_idx)
-
-            d_dist = torch.abs(dmu) + torch.abs(dsd)
-            d_lx = d_dist[:-1, tf_t]
-            d_ly = d_dist[1:, :]
-            d_lx = (d_lx - d_lx.mean(0, keepdim=True)) / torch.clamp(d_lx.std(0, keepdim=True), min=1e-4)
-            d_ly = (d_ly - d_ly.mean(0, keepdim=True)) / torch.clamp(d_ly.std(0, keepdim=True), min=1e-4)
-            XtX_gr, XtY_gr, Y2_gr, n_gr = _suffstats_from_tensors(d_lx, d_ly)
-            W_grang, _, _ = gcv_ridge_from_suffstats(XtX_gr, XtY_gr, Y2_gr, n_gr, tf_indices=tf_idx)
-
-            mu_mid = 0.5 * (mu_w[:-1] + mu_w[1:])
-            mu_mid_n = (mu_mid - mu_mid.mean(0, keepdim=True)) / torch.clamp(mu_mid.std(0, keepdim=True), min=1e-4)
-            C_lead = (((phi_mid_n.T @ dmu_n) - (dmu_n[:, tf_t].T @ mu_mid_n)) / float(n_win - 1)).cpu().numpy()
-            W_ode_np = W_ode.cpu().numpy()
-            W_gr_np = np.abs(W_grang.cpu().numpy()) * np.sign(W_struct + 1e-12)
+            phi_mid = 0.5 * (mu_w[:-1, tf_t] + mu_w[1:, tf_t])
+            phi_mid_c = phi_mid - phi_mid.mean(0, keepdim=True)
+            dmu_c = dmu - dmu.mean(0, keepdim=True)
+            phi_n = phi_mid_c / torch.clamp(phi_mid_c.std(0, keepdim=True), min=1e-6)
+            dmu_n = dmu_c / torch.clamp(dmu_c.std(0, keepdim=True), min=1e-6)
+            XtX_o = phi_n.T @ phi_n
+            XtY_o = phi_n.T @ dmu_n
+            Y2_o = (dmu_n ** 2).sum(dim=0)
+            W_ode, _, gcv_ode = gcv_ridge_from_suffstats(XtX_o, XtY_o, Y2_o, float(n_win - 1), tf_indices=tf_idx)
+            r2_ode = torch.clamp(1.0 - gcv_ode / torch.clamp(Y2_o, min=1e-8), min=0.0, max=1.0).cpu().numpy()
+            r2_st = r2_glob.detach().cpu().numpy()
+            # Symmetric GCV predictive-R^2 weighting between stationary and dynamical views (bounded in [0, 0.5])
+            alpha_ode = 0.5 * r2_ode / np.maximum(r2_ode + r2_st, 1e-8)
+            W_ode_np = W_ode.detach().cpu().numpy()
             r_s = max(float(np.sqrt(np.mean(W_struct ** 2))), 1e-8)
             r_o = max(float(np.sqrt(np.mean(W_ode_np ** 2))), 1e-8)
-            r_g = max(float(np.sqrt(np.mean(W_gr_np ** 2))), 1e-8)
-            w_ode = 0.30 * mean_pi
-            w_gr = 0.30 * (1.0 - mean_pi) + 0.05
-            W_struct = (
-                (1.0 - w_ode - w_gr) * W_struct
-                + w_ode * (W_ode_np / r_o) * r_s
-                + w_gr * (W_gr_np / r_g) * r_s
-            ) * (1.0 + 0.35 * np.tanh(C_lead * 2.5))
+            W_struct = (1.0 - alpha_ode[None, :]) * W_struct + alpha_ode[None, :] * ((W_ode_np / r_o) * r_s)
 
     # 5. Optional Soft Prior Fusion
     if prior_weights is not None:
@@ -1103,51 +1097,41 @@ def fit_nomos_core(
 
     W_struct = _mask_inactive_weights(W_struct, active_mask, tf_idx)
 
-    # 6. EIV-Deattenuated PR -> CP10K Perturbation Model + Centered Non-TF Leak-Free 2-Fold CV Epistasis
-    Z_cp_t = torch.tensor(Z_cp_np, dtype=torch.float32, device=dev)
-    Z_pr_t = torch.tensor(Z_pr_np, dtype=torch.float32, device=dev)
-    XtX_p, XtY_p, Y2_p, n_p = _suffstats_from_tensors(Z_pr_t[:, tf_t], Z_cp_t)
-    W_p2c, _, _ = gcv_ridge_from_suffstats(XtX_p, XtY_p, Y2_p, n_p, tf_indices=tf_idx)
-    conv_pc = torch.clamp((Z_pr_t[:, tf_t] * Z_cp_t[:, tf_t]).mean(dim=0), min=0.25) if kappa > 0.5 else torch.ones(T, device=dev)
+    # 6. Exact Full-N Centered Variance-Stabilized Perturbation Elasticities (continuous across kappa!)
+    mu_pin = sum_pin / float(N)
+    mu_pout = sum_pout / float(N)
+    XtX_pr_c = XtX_pr - float(N) * torch.outer(mu_pin, mu_pin)
+    XtY_pr_c = XtY_pr - float(N) * torch.outer(mu_pin, mu_pout)
+    Y2_pout_c = torch.clamp(Y2_pout - float(N) * (mu_pout ** 2), min=0.0)
+    W_p2c, _, _ = gcv_ridge_from_suffstats(XtX_pr_c.float(), XtY_pr_c.float(), Y2_pout_c.float(), float(N), tf_indices=tf_idx)
+    cov_pc = (conv_xy - float(N) * mu_pin * mu_pout[tf_t]) / float(N)
+    var_pin = torch.clamp(torch.diagonal(XtX_pr_c) / float(N), min=1e-8)
+    conv_pc = torch.clamp((cov_pc / var_pin).float(), min=0.0)
+    # Smooth continuous conversion factor (equals exact 1.0 when kappa == 0 since Z_pin == Z_pout!)
     W_pert = _mask_inactive_weights((W_p2c * conv_pc[:, None]).detach().cpu().numpy().astype(np.float32), active_mask, tf_idx)
 
-    # Epistasis CV strictly on collider-free Z_raw (never CP10K with full lib -> 0 compositional epistasis on shuffled Norman!)
-    Z_raw_t = torch.tensor(Z_raw_np, dtype=torch.float32, device=dev)
-    XtX_r, XtY_r, Y2_r, n_r = _suffstats_from_tensors(Z_raw_t[:, tf_t], Z_raw_t)
-    W_r2r, _, _ = gcv_ridge_from_suffstats(XtX_r, XtY_r, Y2_r, n_r, tf_indices=tf_idx)
-    R1 = Z_raw_t - Z_raw_t[:, tf_t] @ W_r2r
-    epi_info = _fit_cv_epistasis_head(Z_raw_t[:, tf_t], R1, W_pert, tf_idx, dev, seed=seed)
+    # Smooth continuous James-Stein 2-fold CV Epistasis Head over ALL N cells & full Gavish-Donoho TF subspace
+    epi_info = _fit_cv_epistasis_chunked(X, transform, W_r2r, tf_idx, active_mask, dev, seed=seed, chunk_size=chunk_size)
 
-    # 7. Exact Wang-Zhao-Hastie-Owen CATE-RR (Tukey Biweight IRLS) Split-Half Mirror e-BH!
+    # 7. Exact Full-N Schur-Complement CATE-RR (Cauchy IRLS, zero OLS rescue!) Split-Half Mirror e-BH
     fdr_out = None
-    if compute_fdr and N >= 40:
-        if split_labels is not None:
-            uniq = np.unique(split_labels)
-            h1_set = set(uniq[::2])
-            mask1 = np.array([lbl in h1_set for lbl in split_labels], dtype=bool)
-            h1 = np.where(mask1)[0]
-            h2 = np.where(~mask1)[0]
-        else:
-            rng = np.random.default_rng(seed)
-            perm = rng.permutation(N)
-            h1, h2 = perm[: N // 2], perm[N // 2 :]
-        if len(h1) >= 20 and len(h2) >= 20:
-            Z_h1, Z_h2 = Z[h1], Z[h2]
-            p1c = Z_h1[:, tf_t] - Z_h1[:, tf_t].mean(0, keepdim=True)
-            p2c = Z_h2[:, tf_t] - Z_h2[:, tf_t].mean(0, keepdim=True)
-            P1 = torch.where(tf_act_t[None, :] & (p1c.std(0, keepdim=True) > 1e-6), p1c / torch.clamp(p1c.std(0, keepdim=True), min=1e-6), torch.zeros_like(p1c))
-            P2 = torch.where(tf_act_t[None, :] & (p2c.std(0, keepdim=True) > 1e-6), p2c / torch.clamp(p2c.std(0, keepdim=True), min=1e-6), torch.zeros_like(p2c))
-            X1, Y1, n1_y2, n1 = _suffstats_from_tensors(P1, Z_h1)
-            X2, Y2, n2_y2, n2 = _suffstats_from_tensors(P2, Z_h2)
-            G1, _, _ = gcv_ridge_from_suffstats(X1, Y1, n1_y2, n1, tf_indices=tf_idx)
-            G2, _, _ = gcv_ridge_from_suffstats(X2, Y2, n2_y2, n2, tf_indices=tf_idx)
-            W1 = _cate_rr_deconfound_gamma(G1, Z_h1, tf_idx, non_tf_idx)
-            W2 = _cate_rr_deconfound_gamma(G2, Z_h2, tf_idx, non_tf_idx)
-            W1_np = _mask_inactive_weights(W1.cpu().numpy(), active_mask, tf_idx)
-            W2_np = _mask_inactive_weights(W2.cpu().numpy(), active_mask, tf_idx)
-            fdr_out = mirror_fdr_ebh(W1_np, W2_np, tf_idx, prior_weights=prior_weights, alpha=fdr_alpha)
+    if compute_fdr and (is_h1_all is None or n_h1 < 4 or n_h2 < 4):
+        warnings.warn("Split-half Mirror e-BH requires at least 4 cells per half (and >= 2 groups if split_key is set); returning qvalues=None.", UserWarning, stacklevel=2)
+    if is_h1_all is not None and n_h1 >= 4 and n_h2 >= 4:
+        mu1 = sum_h1 / float(n_h1)
+        G_h1 = G_h1_raw - float(n_h1) * torch.outer(mu1, mu1)
+        G_h1 = 0.5 * (G_h1 + G_h1.T)
+        mu2 = sum_h2 / float(n_h2)
+        G_h2 = G_h2_raw - float(n_h2) * torch.outer(mu2, mu2)
+        G_h2 = 0.5 * (G_h2 + G_h2.T)
 
-    idx_cloud = np.linspace(0, N - 1, min(N, 512), dtype=int)
+        W1 = _cate_rr_from_gram(G_h1, n_h1, tf_idx, non_tf_idx)
+        W2 = _cate_rr_from_gram(G_h2, n_h2, tf_idx, non_tf_idx)
+        W1_np = _mask_inactive_weights(W1.detach().cpu().numpy(), active_mask, tf_idx)
+        W2_np = _mask_inactive_weights(W2.detach().cpu().numpy(), active_mask, tf_idx)
+        fdr_out = mirror_fdr_ebh(W1_np, W2_np, tf_idx, prior_weights=prior_weights, alpha=fdr_alpha)
+
+    Z_cloud = np.concatenate(cloud_rows, axis=0) if cloud_rows else np.zeros((0, G), dtype=np.float32)
     return {
         "W": W_struct.astype(np.float32),
         "W_pert": W_pert,
@@ -1155,14 +1139,14 @@ def fit_nomos_core(
         "manifold_basis": V_man_np,
         "manifold_centers": centers_np,
         "manifold_bw2": bw2_np,
-        "Z_log_cloud": Z_raw_np[idx_cloud].copy(),
+        "Z_log_cloud": Z_cloud,
         "sd_log": transform.std_log.astype(np.float32),
         "active_mask": active_mask.copy(),
         "K_conf": K_star,
         "M_states": M_star,
-        "kappa_shot": kappa,
+        "kappa_shot": round(kappa, 4),
         "rho_lib": round(transform.rho_lib, 4),
-        "cyc_snr": round(cyc_snr, 3),
+        "lam_cyc": round(lam_cyc, 4),
         "epi_info": epi_info,
         "fdr": fdr_out,
         "time_s": time.perf_counter() - t0,

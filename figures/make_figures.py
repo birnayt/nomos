@@ -1,7 +1,8 @@
 """Build the nomos benchmark plates from the verified benchmark result files.
 
-Every plotted number is read from the JSON result files; nothing is typed in by hand.
-(Two caption notes in Figure 2C quote earlier-release / side-experiment values as context;
+Every plotted number, and every count or ranking stated in a title, is computed from the
+JSON result files; nothing is typed in by hand.
+
 Usage: python make_figures.py [results_dir] [out_dir]
 (results_dir defaults to $NOMOS_RESULTS_DIR, then ./results)
 """
@@ -116,7 +117,11 @@ def figure1():
         return max(mean, key=mean.get)
     n_lead = sum(suite_best(c) in (OBS, PT) for c, _ in suites)
     words = ["zero", "one", "two", "three", "four", "five"]
-    panel_title(fig, 0.25, 10.1, "A", f"Top mean early precision in {words[n_lead]} of {words[len(suites)]} development suites")
+    short = {"stress": "stress tests", "beeline_syn": "simulated trajectories", "beeline_cur": "Boolean models",
+             "beeline_real": "real tissue", "perturbseq": "CRISPR screens"}
+    led = [short[c] for c, _ in suites if suite_best(c) in (OBS, PT)]
+    panel_title(fig, 0.25, 10.1, "A", f"nomos tops mean early precision in {words[n_lead]} of {words[len(suites)]} suites"
+                + (": " + " and ".join([", ".join(led[:-1]), led[-1]] if len(led) > 1 else led) if led else ""))
     x0, w, gap = 2.15, 2.42, 0.28
     for j, (cat, title) in enumerate(suites):
         ax = axes_in(fig, x0 + j * (w + gap), 7.6, w, 1.95)
@@ -151,11 +156,11 @@ def figure1():
         if j == 2:
             ax.set_xlabel("Mean fold over a random predictor (dashed line = 1, random)")
     W, H = fig.get_size_inches()
-    fig.legend(handles=[Line2D([], [], marker="o", ls="", ms=9, color=GREY, label="early precision ratio (value at right)"),
-                        Line2D([], [], marker="D", ls="", ms=6.5, mfc="white", mec=GREY, mew=1.4, label="precision-recall area ratio"),
-                        Line2D([], [], ls="", marker="", label="not run: needs cell ordering the suite lacks")],
-               loc="lower right", bbox_to_anchor=(15.75 / W, 10.0 / H), ncol=3, fontsize=10.5,
-               handletextpad=0.3, columnspacing=1.6, borderaxespad=0)
+    fig.legend(handles=[Line2D([], [], marker="o", ls="", ms=9, color=GREY, label="early precision (value at right)"),
+                        Line2D([], [], marker="D", ls="", ms=6.5, mfc="white", mec=GREY, mew=1.4, label="precision-recall area"),
+                        Line2D([], [], ls="", marker="", label="not run: needs cell ordering")],
+               loc="lower right", bbox_to_anchor=(15.75 / W, 10.0 / H), ncol=3, fontsize=10,
+               handletextpad=0.3, columnspacing=1.2, borderaxespad=0)
 
     # ---- B: real perturbation screens
     Bm = [OBS, "GRNBoost2", "PIDC", "CellOracleRidge", "Lasso", "PartialCorr", "Pearson"]
@@ -196,7 +201,25 @@ def figure1():
                           "Networks fitted on unperturbed control cells only", labelpad=5)
 
     # ---- C: blind held-out sets
-    panel_title(fig, 8.95, 6.62, "C", "Held-out sets: first on dyn-BFC and the Replogle screen")
+    def blind_first(task, key):
+        """True when a nomos variant holds the strict top value on a held-out set."""
+        vals = {m: blind[m][task][key] for m in ORDER if task in blind[m]}
+        top = max(vals.values())
+        leaders = [m for m, v in vals.items() if np.isclose(v, top)]
+        return all(m in (OBS, PT) for m in leaders)
+    rep_e, rep_a = blind_first("blind_replogle_rpe1", "epr"), blind_first("blind_replogle_rpe1", "auprc_ratio")
+    bfc_e, bfc_a = blind_first("dyn-BFC-2000-1", "epr"), blind_first("dyn-BFC-2000-1", "auprc_ratio")
+    wins = []
+    if rep_e and rep_a:
+        wins.append("Replogle screen")
+    elif rep_e or rep_a:
+        wins.append("Replogle " + ("early precision" if rep_e else "precision-recall area"))
+    if bfc_e and bfc_a:
+        wins.append("dyn-BFC")
+    elif bfc_e or bfc_a:
+        wins.append("dyn-BFC " + ("early precision" if bfc_e else "precision-recall area"))
+    panel_title(fig, 8.95, 6.62, "C", "Held-out: first on " + " and ".join(wins) if wins
+                else "Held-out sets: no first places")
     rows_def = [("dyn-BFC-2000-1", "Simulated bifurcation (dyn-BFC)"), ("mCAD-2000-1", "Cortical area model (mCAD)"),
                 ("mCAD-2000-1-50", "mCAD, 50% dropout"), ("mCAD-2000-1-70", "mCAD, 70% dropout"),
                 ("blind_real_hHep", "Human hepatocytes (hHep)"), ("blind_real_mHSC-GM", "Mouse blood, myeloid (mHSC-GM)"),
@@ -221,21 +244,30 @@ def figure1():
                         Line2D([], [], ls=(0, (4, 3)), color="#555555", lw=0.9, label="random")],
                loc="lower left", bbox_to_anchor=(9.3 / W, 3.42 / H), ncol=4, fontsize=10.5,
                handletextpad=0.2, columnspacing=1.4, borderaxespad=0)
-    fig.text(9.27 / W, 6.36 / H, "Held-out sets (first blind on v1.0.0; re-scored on v1.2.0)", fontsize=9.6, color=AMBER, va="baseline")
+    fig.text(9.27 / W, 6.36 / H, "Held-out sets (first blind on v1.0.0; re-scored on v1.3.0)", fontsize=9.6, color=AMBER, va="baseline")
 
     # ---- D: edge direction
-    panel_title(fig, 0.25, 3.0, "D", "Cell ordering lifts edge-direction accuracy")
     traj = [t for t in TASKS if CAT[t] in ("beeline_syn", "beeline_cur", "beeline_real")]
-    ax = axes_in(fig, 2.15, 0.85, 2.1, 1.8)
     dm = {m: np.mean([dev[m][t]["dir_acc"] for t in traj]) for m in ORDER}
+    d_best = max(dm, key=dm.get)
+    fb_val = dev[OBS]["stress_neg_feedback"]["dir_acc"]
+    if dm[PT] > dm[OBS]:
+        d_title = f"Cell ordering lifts direction accuracy ({dm[OBS]:.2f} to {dm[PT]:.2f})"
+        if d_best not in (OBS, PT):
+            d_title += f", still behind {NAME[d_best]}"
+    else:
+        d_title = "Cell ordering does not lift direction accuracy"
+    panel_title(fig, 0.25, 3.0, "D", d_title)
+    ax = axes_in(fig, 2.15, 0.85, 2.1, 1.8)
     for i, m in enumerate(ORDER):
         ax.plot([0.5, dm[m]], [i, i], color=COL[m], lw=2.2 if m in (OBS, PT) else 1.6, alpha=1 if m in (OBS, PT) else 0.75)
         ax.plot(dm[m], i, "D" if m == PT else "o", ms=8.5 if m in (OBS, PT) else 7, color=COL[m], mec="white", mew=0.8, zorder=4)
-        if m in (OBS, PT, "SINCERITIES"):
-            ax.text(dm[m] + 0.012, i, f"{dm[m]:.2f}", fontsize=10, va="center",
+        if m in (OBS, PT, d_best):
+            side = 1 if dm[m] >= 0.5 else -1
+            ax.text(dm[m] + side * 0.014, i, f"{dm[m]:.2f}", fontsize=10, va="center", ha="left" if side > 0 else "right",
                     color=COL[m] if m in (OBS, PT) else MUTED, fontweight="bold" if m in (OBS, PT) else "normal")
     ax.axvline(0.5, color="#555555", lw=0.9, ls=(0, (4, 3)), zorder=1)
-    ax.set_xlim(0.45, 0.69)
+    ax.set_xlim(min(0.45, min(dm.values()) - 0.085), max(dm.values()) + 0.065)
     method_rows(ax, ORDER); ax.tick_params(axis="y", labelsize=10.5)
     ax.set_xlabel(f"Mean direction accuracy,\n{len(traj)} trajectory datasets")
 
@@ -243,13 +275,24 @@ def figure1():
     fb = [("stress_neg_feedback", "Negative-feedback loop"), ("dyn-LI-2000-1", "Linear cascade (dyn-LI)"),
           ("VSC-2000-1", "Spinal cord model (VSC)")]
     rows = [(lab, {m: dev[m][t]["dir_acc"] if t in dev[m] else None for m in ORDER}) for t, lab in fb]
-    strip_rows(ax, rows, (0.3, 1.04), ref=0.5, step=0.15, valcol=(1.06, 1.2))
-    ax.set_xticks([0.4, 0.6, 0.8, 1.0]); ax.spines["bottom"].set_bounds(0.3, 1.04)
+    lo = min(v for _, d in rows for v in d.values() if v is not None)
+    x_lo = min(0.3, np.floor(lo * 5) / 5 - 0.04)
+    strip_rows(ax, rows, (x_lo, 1.04), ref=0.5, step=0.15, valcol=(1.06, 1.2))
+    ax.set_xticks([t for t in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0) if t >= x_lo]); ax.spines["bottom"].set_bounds(x_lo, 1.04)
     ax.set_xlabel("Direction accuracy, three feedback-rich\nnetworks (nomos value at right; 0.5 = coin flip)")
 
     # ---- E: perturbation prediction
-    panel_title(fig, 8.95, 3.0, "E", "In-silico perturbations lead synthetic epistasis and Norman shifts")
     Em = [OBS, "CellOracleRidge", "Lasso", "PartialCorr", "PIDC", "GRNBoost2", "Pearson"]
+    syn_first = max(Em, key=lambda m: dev[m]["stress_epistasis_and_or"]["pert"]["epistasis_r"]) == OBS
+    nk_keys = ("single_r", "double_r", "epistasis_r")
+    nk_first = sum(max(Em, key=lambda m: dev[m]["norman_2019"]["pert"][k]) == OBS for k in nk_keys)
+    if syn_first and nk_first == len(nk_keys):
+        e_title = "In-silico perturbations lead synthetic epistasis and Norman shifts"
+    elif syn_first:
+        e_title = f"In-silico perturbations lead synthetic epistasis; {nk_first} of {len(nk_keys)} Norman shifts"
+    else:
+        e_title = f"In-silico perturbations: first on {nk_first} of {len(nk_keys)} Norman shift measures"
+    panel_title(fig, 8.95, 3.0, "E", e_title)
     ax = axes_in(fig, 10.6, 0.85, 1.9, 1.8)
     ev = {m: dev[m]["stress_epistasis_and_or"]["pert"]["epistasis_r"] for m in Em}
     for i, m in enumerate(Em):
@@ -289,7 +332,8 @@ def figure2():
 
     # ---- A runtime
     xg, yg = series("GRNBoost2"); xn, yn = series("nomos_gpu"); xc, yc = series("nomos_cpu")
-    panel_title(fig, 0.3, TY, "A", f"One million cells in {yn[-1] / 60:.1f} minutes on one GPU", size=12)
+    panel_title(fig, 0.3, TY, "A", (f"One million cells in {yn[-1]:.1f} seconds on one GPU" if yn[-1] < 120
+                                   else f"One million cells in {yn[-1] / 60:.1f} minutes on one GPU"), size=12)
     ax = axes_in(fig, 1.05, 0.95, 5.0, AH)
     styles = [("GRNBoost2", "#59616D", "s", 1.8), ("nomos_cpu", NAVY, "D", 2.2), ("nomos_gpu", TEAL, "o", 2.8),
               ("PIDC", GREY, "^", 1.6), ("CellOracleRidge", GREY, "v", 1.6)]
@@ -297,12 +341,14 @@ def figure2():
         x, y = series(key)
         ax.plot(x, y, marker=mk, color=c, lw=lw, ms=8 if key.startswith("nomos") else 7, mec="white", mew=0.8,
                 zorder=5 if key == "nomos_gpu" else 3, clip_on=False)
+    cpu_threads = {r.get("threads") for r in sc if r["method"] == "nomos_cpu"}
+    cpu_label = f"nomos ({cpu_threads.pop()} CPU threads)" if len(cpu_threads) == 1 and None not in cpu_threads else "nomos (CPU)"
     # line-start labels in a left gutter, each level with its own first mark
     close = abs(np.log10(yg[0] / yc[0])) < 0.12   # first marks nearly level: stack the two gutter labels
     up = yg[0] >= yc[0]
     ax.text(xg[0] * 0.86, yg[0] * ((1.14 if up else 0.88) if close else 1), "GRNBoost2 (16 cores)", color="#59616D",
             fontsize=10.4, ha="right", va=("bottom" if up else "top") if close else "center")
-    ax.text(xc[0] * 0.86, yc[0] * ((0.88 if up else 1.14) if close else 1), "nomos (32 CPU cores)", color=NAVY,
+    ax.text(xc[0] * 0.86, yc[0] * ((0.88 if up else 1.14) if close else 1), cpu_label, color=NAVY,
             fontsize=10.4, fontweight="bold", ha="right", va=("top" if up else "bottom") if close else "center")
     ax.text(xn[-1] * 0.9, yn[-1] * 1.12, f"{yn[-1]:.1f} s", color=TEAL, fontsize=11, fontweight="bold", ha="right", va="bottom")
     for xi, yi in zip(xn[:-1], yn[:-1]):
@@ -316,10 +362,11 @@ def figure2():
                 arrowprops=dict(arrowstyle="<->", color=AMBER, lw=1.3, shrinkA=0, shrinkB=0))
     for yy in (yg[-1], yn[i50]):   # bracket ticks from each 50k mark to the arrow
         ax.plot([5e4 * 1.09, xa * 1.06], [yy, yy], color=AMBER, lw=0.9)
-    ax.text(xa, yg[-1] * 1.3, f"{yg[-1] / yn[i50]:.1f}\u00d7 slower\nat 50k cells", color=AMBER, fontsize=11,
-            fontweight="bold", ha="center", va="bottom")
+    ax.text(xa, max(yg[-1], yc[-1] if xc[-1] == 5e4 else 0) * 1.45, f"GRNBoost2 {yg[-1] / yn[i50]:.1f}\u00d7 slower\nat 50k cells",
+            color=AMBER, fontsize=11, fontweight="bold", ha="center", va="bottom")
+    ax.text(xc[-1] * 1.07, yc[-1] * 0.58, f"{yc[-1]:.0f} s", color=NAVY, fontsize=10, ha="right", va="top")
     ax.set_xscale("log"); ax.set_yscale("log")
-    ax.set_xlim(4.0e2, 1.5e6); ax.set_ylim(0.15, 1000)
+    ax.set_xlim(2.6e2, 1.5e6); ax.set_ylim(0.15, 1000)
     ax.set_xticks([1e4, 5e4, 2.5e5, 1e6]); ax.xaxis.set_major_formatter(cells_fmt); ax.xaxis.set_minor_locator(mpl.ticker.NullLocator())
     ax.set_yticks([1, 10, 100, 1000]); ax.set_yticklabels(["1 s", "10 s", "100 s", "1,000 s"]); ax.yaxis.set_minor_locator(mpl.ticker.NullLocator())
     ax.tick_params(axis="y", length=3.5)
@@ -329,32 +376,33 @@ def figure2():
 
     # ---- B memory
     vram = series("nomos_gpu", "peak_vram_mb")[1] / 1000.0
-    lo_v, hi_v = f"{vram[1:].min():.1f}", f"{vram[1:].max():.1f}"
-    panel_title(fig, 6.75, TY, "B", f"GPU memory plateaus near {lo_v} GB" if lo_v == hi_v
+    lo_v, hi_v = f"{vram[1:].min():.2f}", f"{vram[1:].max():.2f}"
+    panel_title(fig, 6.75, TY, "B", f"GPU memory plateaus at ~{lo_v} GB" if lo_v == hi_v
                 else f"GPU memory stays near {lo_v}\u2013{hi_v} GB", size=12)
     ax = axes_in(fig, 7.5, 0.95, 2.45, AH)
     x, y = series("nomos_gpu", "peak_vram_mb"); y = y / 1000.0
     ax.fill_between(x[1:], 0, y[1:], color=TEAL, alpha=0.10, lw=0)
     ax.plot(x, y, "-o", color=TEAL, lw=2.6, ms=9, mec="white", mew=0.9, clip_on=False, zorder=4)
-    ax.text(x[0] * 1.2, y[0] - 0.03, f"{y[0]:.2f} GB", color=TEAL, fontsize=10.8, fontweight="bold", ha="left", va="center")
+    y_top = 1.5 if y.max() < 1.2 else np.ceil(y.max() * 1.6)
+    u = y_top / 30.0   # one label offset unit
+    ax.text(x[0], y[0] - 1.1 * u, f"{y[0]:.2f} GB", color=TEAL, fontsize=10.8, fontweight="bold", ha="left", va="top")
     plateau = [f"{v:.2f}" for v in y[1:]]
     if (np.max(y[1:]) - np.min(y[1:])) <= 0.05:   # one label for a flat run of identical readings
-        ax.text(np.sqrt(x[1] * x[-1]), y[1] + 0.1, f"~{np.mean(y[1:]):.2f} GB\nat every larger size",
+        ax.text(np.sqrt(x[1] * x[-1]), y[1] + 1.2 * u, f"~{np.mean(y[1:]):.2f} GB\nat every larger size",
                 color=TEAL, fontsize=10.8, fontweight="bold", ha="center", va="bottom", linespacing=1.3)
     else:
         for k, (xi, yi) in enumerate(zip(x[1:], y[1:])):   # unit once, on the last label
             last = k == len(x) - 2
             below = last and yi < y[-2]            # a falling last segment: label under the mark, clear of the line
-            ax.text(xi, yi - 0.1 if below else yi + 0.09, f"{yi:.2f}" + (" GB" if last else ""), color=TEAL,
+            ax.text(xi, yi - 1.2 * u if below else yi + 1.1 * u, f"{yi:.2f}" + (" GB" if last else ""), color=TEAL,
                     fontsize=10.8, fontweight="bold", ha="center", va="top" if below else "bottom")
-    ax.set_xscale("log"); ax.set_xlim(7e3, 2.2e6); ax.set_ylim(0, 3.2)
+    ax.set_xscale("log"); ax.set_xlim(7e3, 2.2e6); ax.set_ylim(0, y_top)
     ax.set_xticks([1e4, 5e4, 2.5e5, 1e6]); ax.xaxis.set_major_formatter(cells_fmt); ax.xaxis.set_minor_locator(mpl.ticker.NullLocator())
     ax.tick_params(axis="y", length=3.5)
     ax.set_xlabel("Cells (log scale)"); ax.set_ylabel("Peak GPU memory, nomos (GB)")
     ax.text(0.0, 1.03, "Cells are streamed in fixed-size blocks", transform=ax.transAxes, fontsize=10, color=MUTED)
 
     # ---- C calibration
-    panel_title(fig, 10.45, TY, "C", "Zero calls on nulls; FDP near 0.05 on skewed & continuous hidden-factor truth", size=12)
     ax = axes_in(fig, 14.95, 0.95, 2.3, AH)
     f = sf["fdr"]
     g, p, dg, n = f["pure_gaussian_null"], f["poisson_nb_lib_null"], f["dominant_gene_nb_null"], f["norman_2019_nulls"]
@@ -389,8 +437,12 @@ def figure2():
     truths = [multiseed_row("Skewed-regulator network (32k cells)", ms["skewed_gamma_unconf_32k"]),
               multiseed_row("Strong hidden factors, continuous (30k)", ms["cont_strong_hidden_30k"]),
               multiseed_row("Strong hidden factors, shallow counts (30k)", ms["shallow_strong_hidden_30k"]),
-              ("80% hidden confounding, dense (2k)", cm["empirical_fdr"], None,
-               f"{cm['selected'] - cm['tp']} of {cm['selected']} calls false; recall {cm['recall']:.2f} (v1.1: {v11_fdr:.2f})", CORAL)]
+              ("80% hidden confounding, dense (4k)", cm["empirical_fdr"], None,
+               f"{cm['selected'] - cm['tp']} of {cm['selected']} calls false (v1.1 FDP: {v11_fdr:.2f}); recall {cm['recall']:.2f}", CORAL)]
+    c_head = "Zero calls on nulls" if all(r[1] == 0 for r in nulls) else "Null calls stay rare"
+    near = [ms[k]["mean_fdr"] for k in ("skewed_gamma_unconf_32k", "cont_strong_hidden_30k")]
+    panel_title(fig, 10.45, TY, "C", c_head + (f"; skewed & continuous hidden-factor FDP {min(near):.2f}\u2013{max(near):.2f}"
+                                               if max(near) < 0.10 else "; FDP rises above 0.10 on true networks"), size=12)
     ys = list(range(len(nulls))) + [len(nulls) + 0.75 + k for k in range(len(truths))]
     y_sep, y_end = len(nulls) - 0.42, ys[-1] + 0.45
     lab_tr = mpl.transforms.blended_transform_factory(fig.transFigure, ax.transData)
