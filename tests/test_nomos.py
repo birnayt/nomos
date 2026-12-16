@@ -440,3 +440,66 @@ def test_degenerate_constant_rank1_and_small_n_fdr():
     X_n = rng.standard_normal((39, 30)).astype(np.float32) + 5.0
     r39 = nomos.Nomos(device="cpu", seed=42).fit(X_n, tf_names=list(range(8)), compute_fdr=True)
     assert r39.selected is not None and r39.qvalues is not None
+
+
+def test_log1p_sparse_kconf_and_vuong_stability():
+    """Verify unit-variance copula keeps K_conf bounded on sparse log1p(CP10K) counts and Vuong flow is stable under 1-cell drops."""
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    rng = np.random.default_rng(19)
+    N, G, T = 1500, 300, 10
+    H = rng.normal(size=(N, 3))
+    Lam = rng.normal(0.0, 0.5, size=(G, 3))
+    Y_raw = rng.poisson(np.exp(np.clip(H @ Lam.T - 1.8, -4.0, 2.5))).astype(np.float32)
+    lib = np.maximum(Y_raw.sum(axis=1, keepdims=True), 1.0)
+    X_log1p = np.log1p(Y_raw * (1e4 / lib)).astype(np.float32)
+    res_raw = nomos.Nomos(device=dev, seed=42).fit(Y_raw, tf_names=list(range(T)), compute_fdr=False)
+    res_log = nomos.Nomos(device=dev, seed=42).fit(X_log1p, tf_names=list(range(T)), compute_fdr=False)
+    # Unit-variance copula prevents sparse tied-zero K_conf explosion (must stay close to raw-count K_conf!)
+    assert res_log.diagnostics["K_conf"] <= max(res_raw.diagnostics["K_conf"] * 3, 15), (
+        f"Sparse log1p K_conf exploded: {res_log.diagnostics['K_conf']} vs raw {res_raw.diagnostics['K_conf']}"
+    )
+    # Stabilized Vuong cyclic flow stays consistent across 1-cell drops
+    r_drop = nomos.Nomos(device=dev, seed=42).fit(X_log1p[:-1], tf_names=list(range(T)), compute_fdr=False)
+    assert abs(res_log.diagnostics["lam_cyc"] - r_drop.diagnostics["lam_cyc"]) < 0.05
+
+
+def test_copula_row_independence_t1_ipr_and_tiny_positive_scale():
+    """Verify copula row-independence (1-cell activity & sorted-chunk invariance), T=1 IPR silent-TF invariance, and tiny positive scale invariance."""
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    # 1. Row-independent copula: 1-cell cell_activity matches batch & sorted 2-cell-type N=16,384 is chunk-invariant!
+    rng = np.random.default_rng(77)
+    N_c, G_c, T_c = 16384, 30, 6
+    X_a = rng.normal(0.0, 1.0, size=(N_c // 2, G_c))
+    X_b = rng.normal(0.0, 1.0, size=(N_c // 2, G_c))
+    X_a[:, :10] -= 0.7; X_b[:, :10] += 0.7
+    X_sorted = np.vstack([X_a, X_b]).astype(np.float32)
+    m_8k = nomos.Nomos(device=dev, seed=42, chunk_size=8192)
+    r_8k = m_8k.fit(X_sorted, tf_names=list(range(T_c)), compute_fdr=False)
+    r_16k = nomos.Nomos(device=dev, seed=42, chunk_size=16384).fit(X_sorted, tf_names=list(range(T_c)), compute_fdr=False)
+    rel_chunk = float(np.linalg.norm(r_8k.weights - r_16k.weights) / max(np.linalg.norm(r_16k.weights), 1e-8))
+    assert rel_chunk < 1e-3, f"Sorted continuous chunk-size discrepancy: {rel_chunk}"
+    act_full = m_8k.cell_activity(X_sorted[:32])
+    act_one = m_8k.cell_activity(X_sorted[:1])
+    assert np.allclose(act_one.to_numpy()[0], act_full.to_numpy()[0], atol=1e-4)
+
+    # 2. T=1 IPR silent-TF invariance (no len(tf_idx) >= 2 cliff!)
+    X_t1 = rng.normal(size=(600, 40)).astype(np.float32)
+    X_t1[:, 2:20] += 0.7 * X_t1[:, [0]]
+    X_t1[:, 1] = 0.0
+    r_t1 = nomos.Nomos(device=dev, seed=42).fit(X_t1, tf_names=[0], compute_fdr=False)
+    r_t2_sil = nomos.Nomos(device=dev, seed=42).fit(X_t1, tf_names=[0, 1], compute_fdr=False)
+    assert np.allclose(r_t1.weights[0], r_t2_sil.weights[0], atol=1e-3)
+
+    # 3. Tiny positive float scale robustness (1e-13 * abs(X) must NOT wipe active_mask or produce NaN!)
+    X_pos = np.abs(rng.normal(size=(400, 25))).astype(np.float32) + 0.1
+    X_pos[:, 5:] += 0.6 * X_pos[:, :5] @ rng.normal(0, 0.5, size=(5, 20)).astype(np.float32)
+    X_pos = np.maximum(X_pos, 1e-3).astype(np.float32)
+    r_base = nomos.Nomos(device="cpu", seed=42).fit(X_pos, tf_names=list(range(5)), compute_fdr=False)
+    r_tiny = nomos.Nomos(device="cpu", seed=42).fit((X_pos * 1e-13).astype(np.float64), tf_names=list(range(5)), compute_fdr=False)
+    assert np.all(np.isfinite(r_tiny.weights)) and np.linalg.norm(r_tiny.weights) > 0.1
+    assert float(np.corrcoef(r_base.weights.ravel(), r_tiny.weights.ravel())[0, 1]) > 0.90
+    # Signed continuous data is strictly scale-invariant down to 1e-13!
+    X_sgn = (X_pos - X_pos.mean(axis=0, keepdims=True)).astype(np.float64)
+    r_s1 = nomos.Nomos(device="cpu", seed=42).fit(X_sgn, tf_names=list(range(5)), compute_fdr=False)
+    r_s2 = nomos.Nomos(device="cpu", seed=42).fit(X_sgn * 1e-13, tf_names=list(range(5)), compute_fdr=False)
+    assert np.allclose(r_s1.weights, r_s2.weights, atol=1e-5)

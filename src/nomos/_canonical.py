@@ -1,6 +1,6 @@
 """
 Canonical data transformations, spectral operators, robust regression, and
-valid Mirror e-BH inference for nomos v1.3.0.
+valid Mirror e-BH inference for nomos v1.4.0.
 
 All transformations are smooth and continuous across count and continuous regimes,
 operate identically at any sample size N via bounded-memory chunked passes, and
@@ -97,49 +97,72 @@ def gavish_donoho_rank(S: np.ndarray, m: int, n: int) -> tuple[int, float]:
 
 class UnifiedCopulaMapper:
     """
-    Single normal-score Gaussian copula mapper used uniformly at every sample size N.
-    Computes exact mid-rank Blom normal scores when N <= max_knots and smoothly
-    interpolates empirical quantiles via sorted knots above max_knots.
+    Single unified mid-rank Blom normal-score Gaussian copula mapper used at EVERY sample size N.
+    Fits up to `max_knots = 8192` evenly spaced standardized reference rows plus fixed per-gene
+    reference Blom moments `(z_mean, z_sd)`, making `transform()` strictly row-independent and
+    chunk-invariant.
     """
 
     def __init__(self, max_knots: int = 8192):
-        self.max_knots = max_knots
+        self.max_knots = int(max_knots)
         self.q_x: Optional[np.ndarray] = None
-        self.n_ref: int = 0
-        self.active_mask: Optional[np.ndarray] = None
+        self.active: Optional[np.ndarray] = None
+        self.z_mean: Optional[np.ndarray] = None
+        self.z_sd: Optional[np.ndarray] = None
 
-    def fit_from_matrix(self, X, active_mask: np.ndarray, mean_raw: np.ndarray, std_raw: np.ndarray) -> "UnifiedCopulaMapper":
+    def fit_from_matrix(
+        self, X, active_mask: np.ndarray, mean_raw: np.ndarray, std_raw: np.ndarray
+    ) -> "UnifiedCopulaMapper":
         X = ensure_sliceable(X)
         N, G = X.shape
-        K = min(self.max_knots, N)
-        idx = np.linspace(0, N - 1, K, dtype=int)
-        blk = X[idx]
-        arr = blk.toarray().astype(np.float64) if sp.issparse(blk) else np.asarray(blk, dtype=np.float64)
-        act = active_mask[None, :]
-        z = np.where(act, (arr - mean_raw[None, :]) / np.where(active_mask, std_raw, 1.0)[None, :], 0.0).astype(np.float32)
-        self.q_x = np.sort(z, axis=0)
-        self.n_ref = K
-        self.active_mask = active_mask.copy()
+        K = min(N, self.max_knots)
+        idx = np.linspace(0, N - 1, K, dtype=int) if N > K else np.arange(N, dtype=int)
+        sub = X[idx].toarray().astype(np.float64, copy=False) if sp.issparse(X) else np.asarray(X[idx], dtype=np.float64)
+        sub = (sub - mean_raw[None, :]) / np.maximum(std_raw[None, :], 1e-30)
+        sub[:, ~active_mask] = 0.0
+        self.q_x = np.sort(sub.astype(np.float32), axis=0)
+        self.active = active_mask.copy()
+        self.z_mean = np.zeros(G, dtype=np.float64)
+        self.z_sd = np.ones(G, dtype=np.float64)
+        if K > 1:
+            for g in range(G):
+                if not self.active[g]:
+                    continue
+                ref = self.q_x[:, g]
+                if ref[-1] - ref[0] <= 1e-12:
+                    continue
+                lo = np.searchsorted(ref, ref, side="left")
+                hi = np.searchsorted(ref, ref, side="right")
+                mid_rank = 0.5 * (lo + hi) + 0.5
+                u = np.clip((mid_rank - 0.375) / (K + 0.25), 1e-6, 1.0 - 1e-6)
+                z = stats.norm.ppf(u).astype(np.float64)
+                zm = float(np.mean(z))
+                zs = float(np.std(z - zm))
+                self.z_mean[g] = zm
+                self.z_sd[g] = zs if zs > 1e-8 else 0.0
         return self
 
     def transform(self, Z_raw: np.ndarray) -> np.ndarray:
+        Z_raw = np.asarray(Z_raw, dtype=np.float32)
         N, G = Z_raw.shape
         out = np.zeros((N, G), dtype=np.float32)
-        K = float(self.n_ref)
+        K = self.q_x.shape[0]
+        if K <= 1:
+            return out
         for g in range(G):
-            if not self.active_mask[g]:
+            if not self.active[g] or self.z_sd[g] <= 1e-8:
                 continue
-            qx = self.q_x[:, g]
-            if qx[-1] <= qx[0]:
+            ref = self.q_x[:, g]
+            if ref[-1] - ref[0] <= 1e-12:
                 continue
             col = Z_raw[:, g]
-            lo = np.searchsorted(qx, col, side="left")
-            hi = np.searchsorted(qx, col, side="right")
+            lo = np.searchsorted(ref, col, side="left")
+            hi = np.searchsorted(ref, col, side="right")
             mid_rank = 0.5 * (lo + hi) + 0.5
             u = np.clip((mid_rank - 0.375) / (K + 0.25), 1e-6, 1.0 - 1e-6)
-            out[:, g] = stats.norm.ppf(u).astype(np.float32)
+            z = stats.norm.ppf(u).astype(np.float64)
+            out[:, g] = ((z - self.z_mean[g]) / self.z_sd[g]).astype(np.float32)
         return out
-
 
 class StreamingCanonicalTransform:
     """
@@ -215,7 +238,7 @@ class StreamingCanonicalTransform:
         raw_var = np.maximum(col_sq / float(N) - raw_mean ** 2, 0.0)
         raw_std = np.sqrt(raw_var)
         max_std = float(np.max(raw_std)) if raw_std.size > 0 else 0.0
-        self.active_mask = (raw_std > (1e-8 * max_std)) if max_std > 1e-12 else np.zeros(G, dtype=bool)
+        self.active_mask = (raw_std > (1e-8 * max_std)) if max_std > 0.0 else np.zeros(G, dtype=bool)
         self.mean_raw = np.where(self.active_mask, raw_mean, 0.0)
         self.std_raw = np.where(self.active_mask, raw_std, 1.0)
 
@@ -261,8 +284,9 @@ class StreamingCanonicalTransform:
                 if float(np.std(lA_all)) > 1e-8 and float(np.std(lB_all)) > 1e-8:
                     r_raw = float(np.corrcoef(lA_all, lB_all)[0, 1])
                     # Smooth continuous soft-threshold at 3*SE = 3/sqrt(N) (zero jump at threshold!)
-                    # Smooth unbiased positive-part shrinkage: max(0, r^2 - 9/N) / r (continuous at r=3/sqrt(N), unbiased for real r!)
-                    self.rho_lib = float(np.clip(max(0.0, r_raw * r_raw - 9.0 / max(N, 1)) / max(r_raw, 1e-8), 0.0, 1.0)) if r_raw > 0.0 else 0.0
+                    # Smooth positive-part shrinkage + exact Spearman-Brown (1910) full-pool reliability 2*r / (1 + r)
+                    r_sb = float(np.clip(max(0.0, r_raw * r_raw - 9.0 / max(N, 1)) / max(r_raw, 1e-8), 0.0, 1.0)) if r_raw > 0.0 else 0.0
+                    self.rho_lib = float(np.clip((2.0 * r_sb) / (1.0 + r_sb), 0.0, 1.0))
             else:
                 for s in range(0, N, self.chunk_size):
                     e = min(s + self.chunk_size, N)
@@ -378,9 +402,10 @@ class StreamingCanonicalTransform:
             std_cnt_raw = np.sqrt(np.maximum(sum_z2 / float(N) - self.mean_cnt ** 2, 0.0))
             self.mean_cp = np.where(self.active_mask, sum_cp / float(N), 0.0)
             std_cp_raw = np.sqrt(np.maximum(sum_cp2 / float(N) - self.mean_cp ** 2, 0.0))
-            self.active_mask &= (std_cnt_raw > 1e-8) & (std_cp_raw > 1e-8)
-            self.std_cnt = np.where(self.active_mask, std_cnt_raw, 1.0)
-            self.std_cp = np.where(self.active_mask, std_cp_raw, 0.0)
+            if self.kappa_shot >= 1.0:
+                self.active_mask &= (std_cnt_raw > 1e-8) & (std_cp_raw > 1e-8)
+            self.std_cnt = np.where(self.active_mask & (std_cnt_raw > 1e-8), std_cnt_raw, 1.0)
+            self.std_cp = np.where(self.active_mask & (std_cp_raw > 1e-8), std_cp_raw, 0.0)
 
             self.mu_pr = np.where(self.active_mask, np.maximum(sum_y_over_e / float(N), 1e-8), 1.0)
             clip_v = math.sqrt(float(N))
@@ -472,7 +497,7 @@ class StreamingCanonicalTransform:
             return
         self._t_dev = dev
         self._t_mean_raw = torch.tensor(self.mean_raw, dtype=torch.float32, device=dev)
-        self._t_inv_std_raw = torch.tensor(np.where(self.active_mask, 1.0 / np.maximum(self.std_raw, 1e-12), 0.0), dtype=torch.float32, device=dev)
+        self._t_inv_std_raw = torch.tensor(np.where(self.active_mask, 1.0 / np.maximum(self.std_raw, 1e-30), 0.0), dtype=torch.float32, device=dev)
         if self.kappa_shot > 0.0:
             self._t_mean_cnt = torch.tensor(self.mean_cnt, dtype=torch.float32, device=dev)
             self._t_inv_std_cnt = torch.tensor(np.where(self.active_mask, 1.0 / np.maximum(self.std_cnt, 1e-12), 0.0), dtype=torch.float32, device=dev)
@@ -515,7 +540,7 @@ class StreamingCanonicalTransform:
             if return_pert:
                 libs_full = np.maximum(blk.sum(axis=1, keepdims=True), 1.0)
                 x_cp = np.log1p(blk * (1e4 / libs_full))
-                sd_cp_s = np.where(self.active_mask, self.std_cp, 1.0)[None, :]
+                sd_cp_s = np.maximum(self.std_cp, 1e-8)[None, :]
                 z_cp = np.where(act, (x_cp - self.mean_cp[None, :]) / sd_cp_s, 0.0).astype(np.float32)
                 mu_mat = ell_eff * self.mu_pr[None, :]
                 pr = np.where(act, (blk - mu_mat) / np.sqrt(np.maximum(mu_mat + self.inv_th_pr[None, :] * (mu_mat ** 2), 1e-12)), 0.0)

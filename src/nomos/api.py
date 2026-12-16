@@ -1,4 +1,4 @@
-"""Public scikit-learn / AnnData API for nomos v1.3.0."""
+"""Public scikit-learn / AnnData API for nomos v1.4.0."""
 from __future__ import annotations
 
 import math
@@ -294,15 +294,20 @@ class Nomos:
                 if gi in tf_map and active[gi] and sd[gi] > 1e-6:
                     Z1_tf[:, tf_map[gi]] += dv / float(sd[gi])
             V_tf = epi["V_tf"].astype(np.float64)
+            mu_z = epi["mu_z"].astype(np.float64)
             mu_th = epi["mu_th"].astype(np.float64)
+            mu_a = epi["mu_a"].astype(np.float64)
             mu_p = epi["mu_p"].astype(np.float64)
+            B_pq = epi["B_pq"].astype(np.float64)
             iu, ju = epi["iu"], epi["ju"]
             proj, C = epi["proj"].astype(np.float64), epi["C"].astype(np.float64)
-            sa0 = np.tanh(Z0_tf) @ V_tf - mu_th[None, :]
-            sa1 = np.tanh(Z1_tf) @ V_tf - mu_th[None, :]
-            p0 = sa0[:, iu] * sa0[:, ju] - mu_p[None, :]
-            p1 = sa1[:, iu] * sa1[:, ju] - mu_p[None, :]
-            d_epi_z = ((p1 - p0) @ proj) @ C
+            def _anova_feat(Zt_arr):
+                zt = (Zt_arr - mu_z[None, :]) @ V_tf
+                th_c = np.tanh(Zt_arr) - mu_th[None, :]
+                ut = th_c @ V_tf
+                ab = np.hstack([zt, ut]) - mu_a[None, :]
+                return (ut[:, iu] * ut[:, ju] - mu_p[None, :]) - ab @ B_pq
+            d_epi_z = ((_anova_feat(Z1_tf) - _anova_feat(Z0_tf)) @ proj) @ C
             state = state + d_epi_z.mean(axis=0) * sd.astype(np.float64)
             for gi, dv in idx_deltas.items():
                 state[gi] = dv

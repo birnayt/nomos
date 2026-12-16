@@ -117,11 +117,8 @@ def figure1():
         return max(mean, key=mean.get)
     n_lead = sum(suite_best(c) in (OBS, PT) for c, _ in suites)
     words = ["zero", "one", "two", "three", "four", "five"]
-    short = {"stress": "stress tests", "beeline_syn": "simulated trajectories", "beeline_cur": "Boolean models",
-             "beeline_real": "real tissue", "perturbseq": "CRISPR screens"}
-    led = [short[c] for c, _ in suites if suite_best(c) in (OBS, PT)]
     panel_title(fig, 0.25, 10.1, "A", f"nomos tops mean early precision in {words[n_lead]} of {words[len(suites)]} suites"
-                + (": " + " and ".join([", ".join(led[:-1]), led[-1]] if len(led) > 1 else led) if led else ""))
+                + " (bold = suite leader)")
     x0, w, gap = 2.15, 2.42, 0.28
     for j, (cat, title) in enumerate(suites):
         ax = axes_in(fig, x0 + j * (w + gap), 7.6, w, 1.95)
@@ -244,7 +241,7 @@ def figure1():
                         Line2D([], [], ls=(0, (4, 3)), color="#555555", lw=0.9, label="random")],
                loc="lower left", bbox_to_anchor=(9.3 / W, 3.42 / H), ncol=4, fontsize=10.5,
                handletextpad=0.2, columnspacing=1.4, borderaxespad=0)
-    fig.text(9.27 / W, 6.36 / H, "Held-out sets (first blind on v1.0.0; re-scored on v1.3.0)", fontsize=9.6, color=AMBER, va="baseline")
+    fig.text(9.27 / W, 6.36 / H, "Held-out sets (first blind on v1.0.0; re-scored on v1.4.0)", fontsize=9.6, color=AMBER, va="baseline")
 
     # ---- D: edge direction
     traj = [t for t in TASKS if CAT[t] in ("beeline_syn", "beeline_cur", "beeline_real")]
@@ -253,7 +250,10 @@ def figure1():
     fb_val = dev[OBS]["stress_neg_feedback"]["dir_acc"]
     if dm[PT] > dm[OBS]:
         d_title = f"Cell ordering lifts direction accuracy ({dm[OBS]:.2f} to {dm[PT]:.2f})"
-        if d_best not in (OBS, PT):
+        ahead = sorted((m for m in ORDER if m not in (OBS, PT) and dm[m] > dm[PT]), key=dm.get, reverse=True)
+        if len(ahead) == 1:
+            d_title += f", second to {NAME[ahead[0]]}"
+        elif ahead:
             d_title += f", still behind {NAME[d_best]}"
     else:
         d_title = "Cell ordering does not lift direction accuracy"
@@ -264,7 +264,7 @@ def figure1():
         ax.plot(dm[m], i, "D" if m == PT else "o", ms=8.5 if m in (OBS, PT) else 7, color=COL[m], mec="white", mew=0.8, zorder=4)
         if m in (OBS, PT, d_best):
             side = 1 if dm[m] >= 0.5 else -1
-            ax.text(dm[m] + side * 0.014, i, f"{dm[m]:.2f}", fontsize=10, va="center", ha="left" if side > 0 else "right",
+            ax.text(dm[m] + side * 0.02, i, f"{dm[m]:.2f}", fontsize=10, va="center", ha="left" if side > 0 else "right",
                     color=COL[m] if m in (OBS, PT) else MUTED, fontweight="bold" if m in (OBS, PT) else "normal")
     ax.axvline(0.5, color="#555555", lw=0.9, ls=(0, (4, 3)), zorder=1)
     ax.set_xlim(min(0.45, min(dm.values()) - 0.085), max(dm.values()) + 0.065)
@@ -332,14 +332,19 @@ def figure2():
 
     # ---- A runtime
     xg, yg = series("GRNBoost2"); xn, yn = series("nomos_gpu"); xc, yc = series("nomos_cpu")
-    panel_title(fig, 0.3, TY, "A", (f"One million cells in {yn[-1]:.1f} seconds on one GPU" if yn[-1] < 120
+    panel_title(fig, 0.3, TY, "A", (f"One million cells in {yn[-1]:.1f} seconds on one GPU" if yn[-1] < 60
                                    else f"One million cells in {yn[-1] / 60:.1f} minutes on one GPU"), size=12)
     ax = axes_in(fig, 1.05, 0.95, 5.0, AH)
+    # the two 50k end marks nearly coincide: draw the comparison's as an open square around the other
+    same50 = xc[-1] == xg[-1] and abs(np.log10(yg[-1] / yc[-1])) < 0.05
+    if same50:
+        ax.plot(xg[-1], yg[-1], "s", ms=13, mfc="white", mec="#59616D", mew=1.6, zorder=2.5, clip_on=False)
     styles = [("GRNBoost2", "#59616D", "s", 1.8), ("nomos_cpu", NAVY, "D", 2.2), ("nomos_gpu", TEAL, "o", 2.8),
               ("PIDC", GREY, "^", 1.6), ("CellOracleRidge", GREY, "v", 1.6)]
     for key, c, mk, lw in styles:
         x, y = series(key)
         ax.plot(x, y, marker=mk, color=c, lw=lw, ms=8 if key.startswith("nomos") else 7, mec="white", mew=0.8,
+                markevery=(list(range(len(x) - 1)) if key == "GRNBoost2" and same50 else None),
                 zorder=5 if key == "nomos_gpu" else 3, clip_on=False)
     cpu_threads = {r.get("threads") for r in sc if r["method"] == "nomos_cpu"}
     cpu_label = f"nomos ({cpu_threads.pop()} CPU threads)" if len(cpu_threads) == 1 and None not in cpu_threads else "nomos (CPU)"
@@ -362,9 +367,17 @@ def figure2():
                 arrowprops=dict(arrowstyle="<->", color=AMBER, lw=1.3, shrinkA=0, shrinkB=0))
     for yy in (yg[-1], yn[i50]):   # bracket ticks from each 50k mark to the arrow
         ax.plot([5e4 * 1.09, xa * 1.06], [yy, yy], color=AMBER, lw=0.9)
-    ax.text(xa, max(yg[-1], yc[-1] if xc[-1] == 5e4 else 0) * 1.45, f"GRNBoost2 {yg[-1] / yn[i50]:.1f}\u00d7 slower\nat 50k cells",
-            color=AMBER, fontsize=11, fontweight="bold", ha="center", va="bottom")
-    ax.text(xc[-1] * 1.07, yc[-1] * 0.58, f"{yc[-1]:.0f} s", color=NAVY, fontsize=10, ha="right", va="top")
+    ax.text(xa * 1.18, np.sqrt(yg[-1] * yn[i50]) * 1.9, f"GRNBoost2\n{yg[-1] / yn[i50]:.1f}\u00d7 slower\nat 50k cells",
+            color=AMBER, fontsize=11, fontweight="bold", ha="left", va="center", linespacing=1.25)
+    if same50:   # two stacked end values, up and to the left of the shared mark, clear of both lines
+        hi_first = yc[-1] >= yg[-1]
+        top = (f"{yc[-1]:.1f} s", NAVY, "bold") if hi_first else (f"{yg[-1]:.1f} s", "#59616D", "normal")
+        bot = (f"{yg[-1]:.1f} s", "#59616D", "normal") if hi_first else (f"{yc[-1]:.1f} s", NAVY, "bold")
+        y_end = max(yc[-1], yg[-1])
+        for (txt, c, wgt), fy in ((top, 2.05), (bot, 1.55)):
+            ax.text(xc[-1] * 0.93, y_end * fy, txt, color=c, fontsize=10, fontweight=wgt, ha="right", va="center")
+    else:
+        ax.text(xc[-1] * 1.07, yc[-1] * 0.58, f"{yc[-1]:.0f} s", color=NAVY, fontsize=10, ha="right", va="top")
     ax.set_xscale("log"); ax.set_yscale("log")
     ax.set_xlim(2.6e2, 1.5e6); ax.set_ylim(0.15, 1000)
     ax.set_xticks([1e4, 5e4, 2.5e5, 1e6]); ax.xaxis.set_major_formatter(cells_fmt); ax.xaxis.set_minor_locator(mpl.ticker.NullLocator())
@@ -376,18 +389,15 @@ def figure2():
 
     # ---- B memory
     vram = series("nomos_gpu", "peak_vram_mb")[1] / 1000.0
-    lo_v, hi_v = f"{vram[1:].min():.2f}", f"{vram[1:].max():.2f}"
-    panel_title(fig, 6.75, TY, "B", f"GPU memory plateaus at ~{lo_v} GB" if lo_v == hi_v
-                else f"GPU memory stays near {lo_v}\u2013{hi_v} GB", size=12)
+    panel_title(fig, 6.75, TY, "B", f"GPU memory stays under {np.ceil(vram.max() * 10) / 10:.1f} GB", size=12)
     ax = axes_in(fig, 7.5, 0.95, 2.45, AH)
     x, y = series("nomos_gpu", "peak_vram_mb"); y = y / 1000.0
-    ax.fill_between(x[1:], 0, y[1:], color=TEAL, alpha=0.10, lw=0)
+    ax.fill_between(x, 0, y, color=TEAL, alpha=0.10, lw=0)
     ax.plot(x, y, "-o", color=TEAL, lw=2.6, ms=9, mec="white", mew=0.9, clip_on=False, zorder=4)
     y_top = 1.5 if y.max() < 1.2 else np.ceil(y.max() * 1.6)
     u = y_top / 30.0   # one label offset unit
-    ax.text(x[0], y[0] - 1.1 * u, f"{y[0]:.2f} GB", color=TEAL, fontsize=10.8, fontweight="bold", ha="left", va="top")
-    plateau = [f"{v:.2f}" for v in y[1:]]
-    if (np.max(y[1:]) - np.min(y[1:])) <= 0.05:   # one label for a flat run of identical readings
+    ax.text(x[0], y[0] + 1.1 * u, f"{y[0]:.2f}", color=TEAL, fontsize=10.8, fontweight="bold", ha="left", va="bottom")
+    if len({f"{v:.2f}" for v in y[1:]}) == 1:   # one label for a flat run of identical readings
         ax.text(np.sqrt(x[1] * x[-1]), y[1] + 1.2 * u, f"~{np.mean(y[1:]):.2f} GB\nat every larger size",
                 color=TEAL, fontsize=10.8, fontweight="bold", ha="center", va="bottom", linespacing=1.3)
     else:
