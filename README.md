@@ -4,6 +4,11 @@
 
 **Causal gene regulatory network (GRN) inference, context-aware regulons, and nonlinear in-silico perturbation at million-cell scale.**
 
+https://github.com/user-attachments/assets/660e1f7b-fced-461d-8e43-ec10849a3294
+
+*nomos v1.0.1 — Which gene would you follow? (4:50 explainer; [full 1080p60 master MP4](https://github.com/openevidence/nomos/releases/download/v1.2.0/NOMOS_explainer_1080p60.mp4)).*
+
+
 `nomos` is a GPU- and CPU-native Python library for reconstructing directed transcription factor (TF) $\to$ target regulatory networks from single-cell transcriptomics. Rather than relying on correlational tree regressions (`GRNBoost2` / `GENIE3`) or un-deconfounded cluster-wise linear regressions (`CellOracle`), `nomos` unifies collider-free Empirical-Bayes exposure normalization, non-TF Lava spectral deconfounding, data-driven multi-scale cell-state Jacobians with smooth James–Stein Sparse Bayesian Learning, self-stopping cyclic non-Gaussian directionality, Wang–Zhao–Hastie–Owen **CATE-RR** (Huber-initialized Tukey Biweight IRLS) split-sample Mirror e-BH statistics, and variance-stabilized PR$\to$CP10K combinatorial perturbation rollouts in one unified pipeline.
 
 ![Benchmark Overview](figures/fig1_nomos_benchmark_plate.png)
