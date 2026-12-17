@@ -771,7 +771,7 @@ def test_batch_donor_downdate_perturbation_fusion_prior_mask_and_exact_ko():
 
 
 def test_fast_regulons_lowrank_propagator_and_multithread_cpu_cholesky():
-    """Vectorized regulons(), low-rank (G x T) propagator, and multi-thread CPU Cholesky."""
+    """Vectorized regulons(), low-rank (G x T) propagator, and multi-thread CPU ridge solve."""
     import time as _time
     rng = np.random.default_rng(12)
     # 1. Multi-thread CPU Cholesky at T=200 must complete fast without hanging (SPD Cholesky)
@@ -851,3 +851,168 @@ def test_donor_key_split_half_parity_across_2048_2049():
     q_corr = float(np.corrcoef(r_ex.qvalues.ravel(), r_mf.qvalues[:, :2048].ravel())[0, 1])
     assert jacc >= 0.98, f"donor_key 2048->2049 Jaccard drop: {jacc:.4f}"
     assert q_corr >= 0.99, f"donor_key 2048->2049 q-value corr drop: {q_corr:.4f}"
+
+
+def test_weighted_mirror_ebh_consistency_and_correlated_prior_fdr():
+    """Regression: pre-threshold mirror weighting keeps selected == (qvalues <= alpha) and controls FDP under correlated priors."""
+    from nomos._canonical import mirror_fdr_ebh
+    rng = np.random.default_rng(7)
+    fdps = []
+    for _ in range(30):
+        T, G = 10, 500
+        W1 = rng.normal(0.0, 1.0, size=(T, G))
+        W2 = rng.normal(0.0, 1.0, size=(T, G))
+        is_true = np.zeros((T, G), dtype=bool)
+        is_true[0, 10:40] = True
+        W1[is_true] += 4.0
+        W2[is_true] += 4.0
+        prior = np.full((T, G), 0.01, dtype=np.float64)
+        prior[0, 10:110] = 100.0  # shared high prior across 30 true + 70 null
+        out = mirror_fdr_ebh(W1, W2, np.arange(T), prior_weights=prior, alpha=0.05)
+        sel = out["selected"]
+        np.testing.assert_array_equal(sel, out["qvalues"] <= 0.05)
+        if sel.sum() > 0:
+            fdps.append(float((sel & ~is_true).sum()) / float(sel.sum()))
+        else:
+            fdps.append(0.0)
+    assert float(np.mean(fdps)) <= 0.10, f"Inflated mean FDP under correlated prior: {np.mean(fdps):.4f}"
+
+
+def test_smooth_contractive_W_contracts_skew_symmetric_cycle():
+    """Regression: zero-row-sum skew-symmetric cycle must be strictly contracted (sigma_max < 1.0)."""
+    from nomos._solver import _smooth_contractive_W
+    W_skew = torch.tensor([[0.0, 2.0, -2.0], [-2.0, 0.0, 2.0], [2.0, -2.0, 0.0]], dtype=torch.float32)
+    off = 1.0 - torch.eye(3)
+    W_eff = _smooth_contractive_W(W_skew, off)
+    smax = float(torch.linalg.svdvals(W_eff).max().item())
+    assert smax < 1.0, f"Skew-symmetric cycle not contracted: sigma_max={smax:.4f}"
+
+
+def test_velocity_operator_zero_diagonal_under_ties_and_affine_slope():
+    """Regression: centered leave-self-out velocity operator has strictly zero diagonal even under exact ties."""
+    from nomos._solver import _build_sparse_velocity_operator
+    rng = np.random.default_rng(13)
+    Nv = 400
+    pt = np.sort(rng.beta(0.5, 2.0, size=Nv))
+    pt[:20] = 0.0
+    coords = pt[:, None].astype(np.float32)
+    L = _build_sparse_velocity_operator(coords, pt, torch.device("cpu"))
+    assert float(np.max(np.abs(L.diagonal()))) == 0.0
+    assert float(np.max(np.abs(np.asarray(L.sum(axis=1)).ravel()))) < 1e-4
+    # On a pure linear ramp Z = 3*t + 1 away from ties, L @ Z recovers slope ~3.0
+    slope = L @ (3.0 * pt + 1.0)
+    assert abs(float(np.median(slope[40:-40])) - 3.0) < 0.05
+
+
+def test_prior_mask_enforced_inside_regression():
+    """Regression: a collinear TF excluded by prior_mask must not steal weight from the allowed TF."""
+    rng = np.random.default_rng(29)
+    N, G, T = 2000, 30, 6
+    Zt = rng.normal(size=(N, T))
+    Zt[:, 1] = 0.99 * Zt[:, 0] + np.sqrt(1.0 - 0.99 ** 2) * rng.normal(size=N)  # near-duplicate of TF0
+    Zn = rng.normal(size=(N, G - T))
+    Zn[:, 0] += 1.0 * Zt[:, 0]
+    X = np.hstack([Zt, Zn]).astype(np.float32)
+    mask = np.ones((T, G), dtype=bool)
+    mask[1, T] = False  # disallow TF1 -> G6
+    r_masked = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(T)), prior_mask=mask, compute_fdr=False)
+    r_unmasked = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(T)), compute_fdr=False)
+    assert r_masked.weights[1, T] == 0.0
+    # When TF1 is excluded inside ridge, TF0 recovers the full effect (~2x larger than when split with TF1)
+    assert r_masked.weights[0, T] > 1.4 * r_unmasked.weights[0, T]
+
+
+def test_mutilated_sem_cascade_separation_and_no_double_propagation():
+    """Regression: mutilated-SEM fusion isolates direct C->D edge and keeps indirect A->D near zero under do(A, C=0)."""
+    rng = np.random.default_rng(23)
+    G, T = 35, 5
+    genes = [f"G{i}" for i in range(G)]
+
+    def sim(n, clamp=None):
+        eps = rng.normal(size=(n, G))
+        Z = eps.copy()
+        if clamp and 0 in clamp:
+            Z[:, 0] = clamp[0] + 0.3 * eps[:, 0]
+        Z[:, 1] = 0.8 * Z[:, 0] + eps[:, 1]
+        if clamp and 1 in clamp:
+            Z[:, 1] = clamp[1] + 0.3 * eps[:, 1]
+        Z[:, 2] = 0.8 * Z[:, 1] + eps[:, 2]
+        if clamp and 2 in clamp:
+            Z[:, 2] = clamp[2] + 0.3 * eps[:, 2]
+        Z[:, 10] = 0.8 * Z[:, 2] + eps[:, 10]
+        return Z.astype(np.float32)
+
+    X_all = np.vstack([sim(800), sim(150, {0: -3.0}), sim(150, {1: -3.0}), sim(150, {2: -3.0})])
+    pl = np.array(["NT"] * 800 + ["G0"] * 150 + ["G1"] * 150 + ["G2"] * 150)
+    m = nomos.Nomos(device="cpu", seed=42)
+    r = m.fit(X_all, gene_names=genes, tf_names=genes[:T], perturbation_key=pl, control_label="NT", compute_fdr=False)
+    assert abs(r.weights[2, 10]) > 10.0 * max(abs(r.weights[0, 10]), 1e-6)
+    sh = m.simulate_perturbation({"G0": -3.0, "G2": 0.0})
+    assert abs(float(sh["G10"])) < 0.45, f"Indirect A->D leaked under do(A=-3, C=0): {sh['G10']:.3f}"
+
+
+def test_batch_stratified_interventional_fusion_and_combinatorial_label():
+    """Regression: Mantel-Haenszel batch stratification cancels imbalanced batch shifts in perturbation_key fusion."""
+    rng = np.random.default_rng(37)
+    G, T = 30, 5
+    genes = [f"G{i}" for i in range(G)]
+    # Batch 0 and Batch 1 differ by +5.0 on a spurious gene G12
+    X_c0 = rng.normal(size=(400, G)); X_c0[:, 12] += 5.0
+    X_c1 = rng.normal(size=(400, G))
+    # Perturbation G0+G1 is run exclusively in Batch 1 (where G12 is 5.0 lower than Batch 0!)
+    X_p1 = rng.normal(size=(120, G))
+    X_p1[:, 0] -= 3.0; X_p1[:, 1] -= 3.0; X_p1[:, 15] -= 2.5
+    X_all = np.vstack([X_c0, X_c1, X_p1]).astype(np.float32)
+    pl = np.array(["NT"] * 800 + ["G0+G1"] * 120)
+    bl = np.array(["B0"] * 400 + ["B1"] * 400 + ["B1"] * 120)
+    r = nomos.Nomos(device="cpu", seed=42).fit(
+        X_all, gene_names=genes, tf_names=genes[:T], perturbation_key=pl, control_label="NT", batch_key=bl, compute_fdr=False
+    )
+    # Spurious batch-confounded gene G12 must stay near zero while true target G15 is recovered strongly
+    assert abs(r.weights[0, 15]) > 5.0 * max(abs(r.weights[0, 12]), 1e-6)
+    assert abs(r.weights[0, 12]) < 0.05
+
+
+def test_smooth_contractive_W_certified_bound_on_random_and_adversarial():
+    """Regression: _smooth_contractive_W certifies ||W_eff||_2 < 1 on random, symmetric, and degenerate matrices."""
+    from nomos._solver import _smooth_contractive_W
+    torch.manual_seed(0)
+    for T in (3, 50, 200):
+        W = torch.randn((T, T), dtype=torch.float32) * 0.5
+        W_sym = 0.5 * (W + W.T)
+        off = 1.0 - torch.eye(T)
+        for mat in (W, W_sym):
+            W_eff = _smooth_contractive_W(mat, off)
+            smax = float(torch.linalg.svdvals(W_eff).max().item())
+            assert smax < 1.0, f"T={T}: ||W_eff||_2={smax:.6f} >= 1.0"
+            sign, _ = torch.linalg.slogdet(torch.eye(T) - W_eff.T)
+            assert float(sign.item()) > 0.0
+    # Zero and degenerate matrices must produce finite gradients
+    W_z = torch.zeros((5, 5), dtype=torch.float32, requires_grad=True)
+    loss = _smooth_contractive_W(W_z, 1.0 - torch.eye(5)).pow(2).sum()
+    loss.backward()
+    assert torch.isfinite(W_z.grad).all()
+
+
+def test_map_mutilated_sem_unperturbed_tf_matches_bruteforce_schur():
+    """Regression: _map_mutilated_sem_update applies exact self-excluded MAP to unperturbed TF target columns."""
+    from nomos._solver import _map_mutilated_sem_update
+    rng = np.random.default_rng(123)
+    T, G, P = 6, 10, 4
+    tf_idx = np.arange(T, dtype=int)
+    W_obs = rng.normal(0.0, 0.2, size=(T, G))
+    np.fill_diagonal(W_obs[:, :T], 0.0)
+    Xw = rng.normal(0.0, 2.0, size=(P, T))
+    Yw = np.zeros((P, G))
+    Yw[:, :T] = Xw  # exact self-identity for unperturbed TF targets
+    Yw[:, T:] = Xw @ W_obs[:, T:] + rng.normal(0.0, 0.5, size=(P, G - T))
+    # Only TF 0 and TF 1 are perturbed; TFs 2..5 are unperturbed!
+    s_pos = [[0], [1], [0], [1]]
+    W_out = _map_mutilated_sem_update(W_obs, list(Xw), list(Yw), tf_idx, s_pos)
+    for g in range(2, T):
+        keep = [k for k in range(T) if k != g]
+        Xk = Xw[:, keep]
+        rk = Yw[:, g] - Xk @ W_obs[keep, g]
+        expected = W_obs[keep, g] + np.linalg.solve(Xk.T @ Xk + np.eye(T - 1), Xk.T @ rk)
+        np.testing.assert_allclose(W_out[keep, g], expected, atol=1e-12)
+        assert W_out[g, g] == 0.0

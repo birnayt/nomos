@@ -1,4 +1,4 @@
-"""Public scikit-learn / AnnData API for nomos v2.0.0."""
+"""Public scikit-learn / AnnData API for nomos v2.1.0."""
 from __future__ import annotations
 
 import math
@@ -432,11 +432,11 @@ class Nomos:
         epi = self._internal_["epi_info"]
         if state is None and epi["R_epi"] > 0 and len(idx_deltas) >= 1:
             Z0_tf = self._internal_["Z_log_cloud"][:, self._tf_indices_].astype(np.float64)
-            tf_map = {int(g): pos for pos, g in enumerate(self._tf_indices_)}
             Z1_tf = Z0_tf.copy()
-            for gi, dv in idx_deltas.items():
-                if gi in tf_map and active[gi] and sd[gi] > 1e-6:
-                    Z1_tf[:, tf_map[gi]] += dv / float(sd[gi])
+            for pos, gi in enumerate(self._tf_indices_):
+                gi_i = int(gi)
+                if active[gi_i] and sd[gi_i] > 1e-6:
+                    Z1_tf[:, pos] += float(shift[gi_i]) / float(sd[gi_i])
             V_tf = epi["V_tf"].astype(np.float64)
             mu_z = epi["mu_z"].astype(np.float64)
             mu_th = epi["mu_th"].astype(np.float64)

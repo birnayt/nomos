@@ -1,6 +1,6 @@
 """
 Canonical data transformations, spectral operators, tiled robust regression, and
-valid Mirror e-BH inference for nomos v2.0.0.
+valid Mirror e-BH inference for nomos v2.1.0.
 
 All transformations are smooth and continuous across count and continuous regimes,
 operate identically at any sample size N and gene count G via bounded-memory chunked
@@ -907,8 +907,15 @@ def mirror_fdr_ebh(
     alpha: float = 0.05,
 ) -> dict:
     """
-    Dai et al. (2023) / Ren & Barber (2024) Mirror Statistics + valid Mirror e-values
-    and Wang & Ramdas (2022) Weighted e-BH selection (with optional candidate `prior_mask`).
+    Dai et al. (2023) / Ren & Barber (2024) Mirror Statistics + exact compound Mirror
+    e-values with optional candidate `prior_mask` and unit-invariant `prior_weights`.
+
+    When `prior_weights` is provided, deterministic positive weights multiply the mirror
+    statistic *before* thresholding (`M_tilde = pw_w * M`). Because `M_j =_d -M_j` under
+    symmetric independent null mirror signs implies `M_tilde_j =_d -M_tilde_j`, this
+    preserves finite-sample compound e-value validity (`sum_{j in H_0} E[e_j] <= m`)
+    under that condition, allows informative priors to rescue sub-threshold edges, and
+    keeps `qvalues <= alpha` consistent with `selected`.
     """
     T, G = W1.shape
     M = np.sign(W1 * W2) * np.sqrt(np.abs(W1 * W2))
@@ -923,7 +930,10 @@ def mirror_fdr_ebh(
         M[~valid_mask] = 0.0
 
     m_tot = int(valid_mask.sum())
-    flat_M = M[valid_mask]
+    flat_M = M[valid_mask].astype(np.float64, copy=True)
+    if prior_weights is not None and m_tot > 0:
+        pw_w = normalize_unit_invariant_prior(prior_weights, valid_mask)
+        flat_M *= pw_w[valid_mask]
 
     pos_vals = np.sort(flat_M[flat_M > 0])
     neg_abs = np.sort(-flat_M[flat_M < 0])
@@ -951,35 +961,20 @@ def mirror_fdr_ebh(
     q_mat[valid_mask] = q_valid
 
     e_valid = np.zeros_like(flat_M, dtype=np.float64)
-    if np.isfinite(tau_alpha) and m_tot > 0:
-        e_valid[flat_M >= tau_alpha] = float(m_tot) / (1.0 + n_neg_at_tau)
-
-    if prior_weights is not None and m_tot > 0:
-        pw_w = normalize_unit_invariant_prior(prior_weights, valid_mask)
-        pw_valid = pw_w[valid_mask]
-        pw_valid = pw_valid / max(float(np.mean(pw_valid)), 1e-12)
-        e_weighted = e_valid * pw_valid
-    else:
-        e_weighted = e_valid
-
     sel_valid = np.zeros(m_tot, dtype=bool)
-    if m_tot > 0 and np.any(e_weighted > 0):
-        order = np.argsort(-e_weighted, kind="mergesort")
-        e_sorted = e_weighted[order]
-        ranks = np.arange(1, m_tot + 1, dtype=np.float64)
-        thresh = float(m_tot) / (alpha * ranks)
-        passing = np.where(e_sorted >= thresh)[0]
-        if passing.size > 0:
-            sel_valid[order[: int(passing[-1]) + 1]] = True
+    if np.isfinite(tau_alpha) and m_tot > 0:
+        pass_mask = flat_M >= tau_alpha
+        e_valid[pass_mask] = float(m_tot) / (1.0 + n_neg_at_tau)
+        sel_valid = pass_mask
 
     e_mat = np.zeros((T, G), dtype=np.float64)
-    e_mat[valid_mask] = e_weighted
+    e_mat[valid_mask] = e_valid
     sel_mat = np.zeros((T, G), dtype=bool)
     sel_mat[valid_mask] = sel_valid
 
     return {
         "mirror": M.astype(np.float32),
-        "qvalues": q_mat.astype(np.float32),
+        "qvalues": q_mat.astype(np.float64),
         "evalues": e_mat.astype(np.float32),
         "selected": sel_mat,
     }
