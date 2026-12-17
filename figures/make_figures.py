@@ -241,7 +241,7 @@ def figure1():
                         Line2D([], [], ls=(0, (4, 3)), color="#555555", lw=0.9, label="random")],
                loc="lower left", bbox_to_anchor=(9.3 / W, 3.42 / H), ncol=4, fontsize=10.5,
                handletextpad=0.2, columnspacing=1.4, borderaxespad=0)
-    fig.text(9.27 / W, 6.36 / H, "Held-out sets (first blind on v1.0.0; re-scored on v1.4.0)", fontsize=9.6, color=AMBER, va="baseline")
+    fig.text(9.27 / W, 6.36 / H, f"Held-out sets (first blind on v1.0.0; re-scored on v{blind['version']})", fontsize=9.6, color=AMBER, va="baseline")
 
     # ---- D: edge direction
     traj = [t for t in TASKS if CAT[t] in ("beeline_syn", "beeline_cur", "beeline_real")]
@@ -325,8 +325,13 @@ def figure2():
     TY, AH = 7.52, 6.05   # title baseline and axes height, inches
     W, H = fig.get_size_inches()
     sc = sf["scaling"]
+    def kind(name):
+        """Result-file method name -> series key (nomos runs are tagged by device)."""
+        if name.startswith("nomos"):
+            return "nomos_gpu" if "GPU" in name.upper() else "nomos_cpu"
+        return name
     def series(method, key="time_s"):
-        pts = sorted((r["N"], r[key]) for r in sc if r["method"] == method and key in r)
+        pts = sorted((r["N"], r[key]) for r in sc if kind(r["method"]) == method and key in r)
         return np.array([p[0] for p in pts]), np.array([p[1] for p in pts])
     cells_fmt = mpl.ticker.FuncFormatter(lambda v, _: {1e4: "10k", 5e4: "50k", 2.5e5: "250k", 1e6: "1M"}.get(v, ""))
 
@@ -346,7 +351,7 @@ def figure2():
         ax.plot(x, y, marker=mk, color=c, lw=lw, ms=8 if key.startswith("nomos") else 7, mec="white", mew=0.8,
                 markevery=(list(range(len(x) - 1)) if key == "GRNBoost2" and same50 else None),
                 zorder=5 if key == "nomos_gpu" else 3, clip_on=False)
-    cpu_threads = {r.get("threads") for r in sc if r["method"] == "nomos_cpu"}
+    cpu_threads = {r.get("threads") for r in sc if kind(r["method"]) == "nomos_cpu"}
     cpu_label = f"nomos ({cpu_threads.pop()} CPU threads)" if len(cpu_threads) == 1 and None not in cpu_threads else "nomos (CPU)"
     # line-start labels in a left gutter, each level with its own first mark
     close = abs(np.log10(yg[0] / yc[0])) < 0.12   # first marks nearly level: stack the two gutter labels
@@ -358,7 +363,7 @@ def figure2():
     ax.text(xn[-1] * 0.9, yn[-1] * 1.12, f"{yn[-1]:.1f} s", color=TEAL, fontsize=11, fontweight="bold", ha="right", va="bottom")
     for xi, yi in zip(xn[:-1], yn[:-1]):
         ax.text(xi * 1.12, yi * 0.84, f"{yi:.1f} s", color=TEAL, fontsize=10, ha="left", va="top", path_effects=HALO)
-    ax.text(1.3e5, yn[1] * 0.92, "nomos (one H100 GPU)", color=TEAL, fontsize=11, fontweight="bold", ha="left", va="top")
+    ax.text(1.4e6, np.sqrt(yn[0] * yn[1]) * 0.95, "nomos (one H100 GPU)", color=TEAL, fontsize=11, fontweight="bold", ha="right", va="top")
     for key, lab in (("PIDC", "PIDC (GPU)"), ("CellOracleRidge", "CellOracle ridge")):
         x, y = series(key)
         ax.text(x[-1] * 1.18, y[-1], lab, color=MUTED, fontsize=10.8, va="center", ha="left")
@@ -367,8 +372,9 @@ def figure2():
                 arrowprops=dict(arrowstyle="<->", color=AMBER, lw=1.3, shrinkA=0, shrinkB=0))
     for yy in (yg[-1], yn[i50]):   # bracket ticks from each 50k mark to the arrow
         ax.plot([5e4 * 1.09, xa * 1.06], [yy, yy], color=AMBER, lw=0.9)
-    ax.text(xa * 1.18, np.sqrt(yg[-1] * yn[i50]) * 1.9, f"GRNBoost2\n{yg[-1] / yn[i50]:.1f}\u00d7 slower\nat 50k cells",
-            color=AMBER, fontsize=11, fontweight="bold", ha="left", va="center", linespacing=1.25)
+    # label sits above the bracket's top end, in the empty band over every line
+    ax.text(xa * 0.97, max(yg[-1], yc[-1]) * 1.3, f"GRNBoost2\n{yg[-1] / yn[i50]:.1f}\u00d7 slower\nat 50k cells",
+            color=AMBER, fontsize=11, fontweight="bold", ha="left", va="bottom", linespacing=1.25)
     if same50:   # two stacked end values, up and to the left of the shared mark, clear of both lines
         hi_first = yc[-1] >= yg[-1]
         top = (f"{yc[-1]:.1f} s", NAVY, "bold") if hi_first else (f"{yg[-1]:.1f} s", "#59616D", "normal")
@@ -396,11 +402,15 @@ def figure2():
     ax.plot(x, y, "-o", color=TEAL, lw=2.6, ms=9, mec="white", mew=0.9, clip_on=False, zorder=4)
     y_top = 1.5 if y.max() < 1.2 else np.ceil(y.max() * 1.6)
     u = y_top / 30.0   # one label offset unit
-    ax.text(x[0], y[0] + 1.1 * u, f"{y[0]:.2f}", color=TEAL, fontsize=10.8, fontweight="bold", ha="left", va="bottom")
-    if len({f"{v:.2f}" for v in y[1:]}) == 1:   # one label for a flat run of identical readings
+    if len({f"{v:.2f}" for v in y}) == 1:      # perfectly flat: one label for the whole line
+        ax.text(np.sqrt(x[0] * x[-1]), y[0] + 1.2 * u, f"{y[0]:.2f} GB at every size",
+                color=TEAL, fontsize=10.8, fontweight="bold", ha="center", va="bottom")
+    elif len({f"{v:.2f}" for v in y[1:]}) == 1:
+        ax.text(x[0], y[0] + 1.1 * u, f"{y[0]:.2f}", color=TEAL, fontsize=10.8, fontweight="bold", ha="left", va="bottom")   # one label for a flat run of identical readings
         ax.text(np.sqrt(x[1] * x[-1]), y[1] + 1.2 * u, f"~{np.mean(y[1:]):.2f} GB\nat every larger size",
                 color=TEAL, fontsize=10.8, fontweight="bold", ha="center", va="bottom", linespacing=1.3)
     else:
+        ax.text(x[0], y[0] + 1.1 * u, f"{y[0]:.2f}", color=TEAL, fontsize=10.8, fontweight="bold", ha="left", va="bottom")
         for k, (xi, yi) in enumerate(zip(x[1:], y[1:])):   # unit once, on the last label
             last = k == len(x) - 2
             below = last and yi < y[-2]            # a falling last segment: label under the mark, clear of the line
@@ -411,6 +421,14 @@ def figure2():
     ax.tick_params(axis="y", length=3.5)
     ax.set_xlabel("Cells (log scale)"); ax.set_ylabel("Peak GPU memory, nomos (GB)")
     ax.text(0.0, 1.03, "Cells are streamed in fixed-size blocks", transform=ax.transAxes, fontsize=10, color=MUTED)
+    atlas = [r for r in sf.get("flagship_atlas_scale", []) if "peak_vram_gb" in r and "log1p" not in r["mode"] and "pseudotime" not in r["mode"]]
+    if atlas:   # the largest full-transcriptome run, stated as a note (different problem size, so not on the curve)
+        big = max(atlas, key=lambda r: r["G"] * r["T"] * r["N"])
+        ax.text(0.5, 0.30, "Full-transcriptome run", transform=ax.transAxes, fontsize=10, color=MUTED, ha="center", va="bottom")
+        ax.text(0.5, 0.285, f"{big['N'] // 1000}k cells \u00d7 {big['G'] // 1000}k genes\n\u00d7 {big['T']:,} regulators:", transform=ax.transAxes,
+                fontsize=10.4, color=INK, ha="center", va="top", linespacing=1.3)
+        ax.text(0.5, 0.165, f"{big['peak_vram_gb']:.2f} GB peak", transform=ax.transAxes, fontsize=11.5, color=TEAL,
+                fontweight="bold", ha="center", va="top")
 
     # ---- C calibration
     ax = axes_in(fig, 14.95, 0.95, 2.3, AH)
