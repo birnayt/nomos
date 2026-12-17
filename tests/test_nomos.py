@@ -1018,6 +1018,45 @@ def test_map_mutilated_sem_unperturbed_tf_matches_bruteforce_schur():
         assert W_out[g, g] == 0.0
 
 
+def test_batch_key_centers_epistasis_rollout_cloud():
+    """Regression: Z_log_cloud must be batch-centered to match _fit_cv_epistasis_chunked during simulate_perturbation()."""
+    rng = np.random.default_rng(7)
+    N, G, T, D = 2000, 80, 10, 4
+    donors = np.repeat(np.arange(D), N // D)
+    genes = [f"G{i}" for i in range(G)]
+    Z0 = rng.normal(size=(N, G))
+    Z0[:, 10:25] += (2.5 * np.tanh(Z0[:, 0]) * np.tanh(Z0[:, 1]))[:, None]
+    X_clean = Z0.astype(np.float32)
+    d_eff = np.zeros((D, G), dtype=np.float32)
+    d_eff[0, :T] = 5.0; d_eff[1, :T] = -5.0; d_eff[2, :T] = 3.0; d_eff[3, :T] = -3.0
+    X_shift = X_clean + d_eff[donors]
+
+    m_c = nomos.Nomos(device="cpu", seed=42)
+    m_c.fit(X_clean, gene_names=genes, tf_names=genes[:T], donor_key=donors, compute_fdr=False)
+    s_c = m_c.simulate_perturbation({"G0": 1.5, "G1": 1.5}, as_series=False)
+
+    m_s = nomos.Nomos(device="cpu", seed=42)
+    m_s.fit(X_shift, gene_names=genes, tf_names=genes[:T], donor_key=donors, compute_fdr=False)
+    s_s = m_s.simulate_perturbation({"G0": 1.5, "G1": 1.5}, as_series=False)
+
+    assert float(np.mean(s_s[10:25])) > 0.30, (
+        f"Un-centered Z_log_cloud collapsed epistasis shift: {np.mean(s_s[10:25]):.4f} vs {np.mean(s_c[10:25]):.4f}"
+    )
+    assert float(np.corrcoef(s_c, s_s)[0, 1]) > 0.80, (
+        f"Epistasis rollout correlation degraded under donor shifts: {float(np.corrcoef(s_c, s_s)[0, 1]):.4f}"
+    )
+
+    # Exact batch-centering identity on raw integer counts (kappa == 1.0)
+    Y_cnt = rng.poisson(np.exp(np.clip(0.5 * Z0[:400] + 1.0 * (donors[:400, None] == 0), -3, 3))).astype(np.float32)
+    m_cnt = nomos.Nomos(device="cpu", seed=42)
+    m_cnt.fit(Y_cnt, gene_names=genes, tf_names=genes[:T], donor_key=donors[:400], compute_fdr=False)
+    # Since N=400 <= 512, Z_log_cloud holds all 400 cells and each donor's column mean is identically 0
+    for d in range(D):
+        md = donors[:400] == d
+        if np.any(md):
+            assert float(np.max(np.abs(m_cnt._internal_["Z_log_cloud"][md].mean(axis=0)))) < 1e-5
+
+
 def test_single_batch_key_preserves_mirror_ebh():
     """Regression: a 1-batch batch_key falls back to cell split-half Mirror e-BH instead of returning qvalues=None."""
     rng = np.random.default_rng(19)

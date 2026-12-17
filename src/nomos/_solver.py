@@ -1418,7 +1418,7 @@ def fit_nomos_core(
             diag_h1 = torch.zeros(G, dtype=torch.float64, device=dev)
             n_h1, n_h2 = 0, 0
 
-    cloud_idx = np.linspace(0, N - 1, min(N, 512), dtype=int)
+    cloud_idx = np.unique(np.linspace(0, N - 1, min(N, 512), dtype=int))
     cloud_set = set(cloud_idx.tolist())
     cloud_rows = []
 
@@ -2706,6 +2706,9 @@ def fit_nomos_core(
         fdr_out = mirror_fdr_ebh(W1_mf, W2_mf, tf_idx, prior_weights=prior_weights, prior_mask=prior_mask, alpha=fdr_alpha)
 
     Z_cloud = np.concatenate(cloud_rows, axis=0) if cloud_rows else np.zeros((0, G), dtype=np.float32)
+    assert Z_cloud.shape[0] == len(cloud_idx)
+    if n_batches > 0 and batch_ids is not None and mu_batch_t is not None and Z_cloud.shape[0] > 0:
+        Z_cloud = (Z_cloud - mu_batch_t.detach().cpu().numpy()[batch_ids[cloud_idx]]).astype(np.float32)
     return {
         "W": W_struct.astype(np.float32),
         "W_pert": W_pert,
