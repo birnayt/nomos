@@ -9,7 +9,6 @@ passes, and contain zero hard regime cliffs or non-robust fallback rescues.
 from __future__ import annotations
 
 import math
-import warnings
 from typing import Optional
 
 import numpy as np
@@ -417,14 +416,7 @@ class StreamingCanonicalTransform:
                         libs_pool_all[s:e] = np.maximum(blk[:, exp_pool].sum(axis=1), 1.0)
                         lA_all[s:e] = np.log1p(blk[:, gA].sum(axis=1))
                         lB_all[s:e] = np.log1p(blk[:, gB].sum(axis=1))
-                use_batch_eb = (batch_ids is not None and n_batches >= 2 and (N - n_batches) >= 2)
-                if batch_ids is not None and n_batches >= 2 and (N - n_batches) < 2:
-                    warnings.warn(
-                        f"batch_key has {n_batches} groups for {N} cells (< 2 within-batch residual dof); "
-                        "falling back to global exposure statistics.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
+                use_batch_eb = (batch_ids is not None and n_batches >= 2)
                 if use_batch_eb:
                     b_cnt_rho = np.maximum(np.bincount(batch_ids, minlength=n_batches).astype(np.float64), 1.0)
                     lA_eval = lA_all - (np.bincount(batch_ids, weights=lA_all, minlength=n_batches) / b_cnt_rho)[batch_ids]
@@ -472,7 +464,7 @@ class StreamingCanonicalTransform:
                 if is_sp_ref:
                     del sub_ref_csc
 
-                use_batch_eb = (batch_ids is not None and n_batches >= 2 and (N - n_batches) >= 2)
+                use_batch_eb = (batch_ids is not None and n_batches >= 2)
                 if use_gpu:
                     se_t = torch.zeros(G, dtype=torch.float64, device=device)
                     se2_t = torch.zeros(G, dtype=torch.float64, device=device)
