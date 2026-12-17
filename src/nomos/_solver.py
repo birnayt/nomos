@@ -1288,8 +1288,10 @@ def fit_nomos_core(
         raise ValueError(f"pseudotime length ({len(pseudotime)}) does not match number of cells ({N_all}).")
     if split_labels is not None and len(split_labels) != N_all:
         raise ValueError(f"split_key length ({len(split_labels)}) does not match number of cells ({N_all}).")
-    if batch_labels is not None and len(batch_labels) != N_all:
-        raise ValueError(f"batch_key/donor_key length ({len(batch_labels)}) does not match number of cells ({N_all}).")
+    if batch_labels is not None:
+        batch_labels = np.asarray(batch_labels).reshape(-1)
+        if len(batch_labels) != N_all:
+            raise ValueError(f"batch_key/donor_key length ({len(batch_labels)}) does not match number of cells ({N_all}).")
     if group_labels is not None and len(group_labels) != N_all:
         raise ValueError(f"groupby length ({len(group_labels)}) does not match number of cells ({N_all}).")
     if perturbation_labels is not None and len(perturbation_labels) != N_all:
@@ -1361,7 +1363,7 @@ def fit_nomos_core(
             batch_counts = b_cnt.astype(np.float64)
 
     # Balanced group-aware split mask for Mirror e-BH, epistasis CV, and cyclic CV
-    eff_split_labels = split_labels if split_labels is not None else batch_labels
+    eff_split_labels = split_labels if split_labels is not None else (batch_labels if n_batches > 0 else None)
     is_h1_all = None
     if compute_fdr and N >= 4:
         if eff_split_labels is not None:

@@ -1016,3 +1016,16 @@ def test_map_mutilated_sem_unperturbed_tf_matches_bruteforce_schur():
         expected = W_obs[keep, g] + np.linalg.solve(Xk.T @ Xk + np.eye(T - 1), Xk.T @ rk)
         np.testing.assert_allclose(W_out[keep, g], expected, atol=1e-12)
         assert W_out[g, g] == 0.0
+
+
+def test_single_batch_key_preserves_mirror_ebh():
+    """Regression: a 1-batch batch_key falls back to cell split-half Mirror e-BH instead of returning qvalues=None."""
+    rng = np.random.default_rng(19)
+    X = rng.normal(size=(400, 40)).astype(np.float32)
+    r_b1 = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(6)), batch_key=np.zeros(400, dtype=int), compute_fdr=True)
+    assert r_b1.qvalues is not None and r_b1.selected is not None
+    assert int(r_b1.selected.sum()) == 0
+    # Explicit 1-group split_key still warns and returns qvalues=None
+    with pytest.warns(UserWarning, match="Split-half Mirror e-BH"):
+        r_s1 = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(6)), split_key=np.zeros(400, dtype=int), compute_fdr=True)
+    assert r_s1.qvalues is None and r_s1.selected is None
