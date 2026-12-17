@@ -1018,6 +1018,29 @@ def test_map_mutilated_sem_unperturbed_tf_matches_bruteforce_schur():
         assert W_out[g, g] == 0.0
 
 
+def test_batch_key_centers_cyclic_flow_on_donor_shifts():
+    """Regression: Pass 3 cyclic non-Gaussian flow must remove per-batch means when donor_key/batch_key is passed."""
+    rng = np.random.default_rng(42)
+    N, G, T, D = 2400, 100, 12, 6
+    donors = np.repeat(np.arange(D), N // D)
+    B = np.zeros((G, G))
+    for u, v in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (6, 7), (7, 8), (8, 9), (1, 0)]:
+        B[v, u] = 0.55 if (u, v) != (1, 0) else -0.55
+    for t in range(T):
+        tgts = rng.choice(np.arange(T, G), size=6, replace=False)
+        B[tgts, t] = rng.choice([-1.0, 1.0], size=6) * 0.65
+    eps = (rng.gamma(1.3, 1.0, size=(N, G)) - 1.3) / np.sqrt(1.3)
+    X_clean = (eps @ np.linalg.inv(np.eye(G) - B).T).astype(np.float32)
+    d_shift = (np.exp(rng.normal(0.0, 1.1, size=(D, 2))) @ rng.normal(0.0, 2.5, size=(G, 2)).T).astype(np.float32)
+    X_donor = (X_clean + d_shift[donors]).astype(np.float32)
+
+    r_donor = nomos.Nomos(device="cpu", seed=42).fit(X_donor, tf_names=list(range(T)), donor_key=donors, compute_fdr=False)
+    true_dir = [(1, 2), (2, 3), (3, 4), (4, 5), (6, 7), (7, 8), (8, 9)]
+    dir_acc = float(np.mean([1.0 if abs(r_donor.weights[u, v]) > abs(r_donor.weights[v, u]) else 0.0 for u, v in true_dir]))
+    assert dir_acc >= 0.85, f"Donor shifts degraded cyclic TF->TF dir_acc to {dir_acc:.3f}"
+    assert r_donor.weights[0, 1] > 0.05 and r_donor.weights[1, 0] < -0.05
+
+
 def test_batch_key_centers_epistasis_rollout_cloud():
     """Regression: Z_log_cloud must be batch-centered to match _fit_cv_epistasis_chunked during simulate_perturbation()."""
     rng = np.random.default_rng(7)
