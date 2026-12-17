@@ -1018,6 +1018,60 @@ def test_map_mutilated_sem_unperturbed_tf_matches_bruteforce_schur():
         assert W_out[g, g] == 0.0
 
 
+def test_batch_key_within_batch_exposure_prevents_depth_collider():
+    """Regression: batch_key must estimate exposure shrinkage within-batch to prevent between-batch depth colliders."""
+    from nomos._canonical import StreamingCanonicalTransform
+
+    rng = np.random.default_rng(10)
+    N, G, T, D = 2400, 180, 14, 12
+    batches = np.repeat(np.arange(D), N // D)
+    base_mu = np.exp(rng.normal(-1.0, 1.1, size=(1, G)))
+    b_depth = np.exp(rng.normal(0.0, 0.8, size=D))
+    lib_within = np.exp(rng.normal(0.0, 0.5, size=(N, 1)))
+    # Non-TF genes scale with total depth; TFs share between-batch depth shifts only (null within each batch)
+    lam_tf = b_depth[batches, None] * base_mu[:, :T]
+    lam_ntf = b_depth[batches, None] * lib_within * base_mu[:, T:]
+    Y = np.hstack([
+        rng.negative_binomial(2.0, 2.0 / (2.0 + lam_tf)),
+        rng.negative_binomial(2.0, 2.0 / (2.0 + lam_ntf)),
+    ]).astype(np.float32)
+
+    # Brute-force per-batch demeaned OLS reference check for exact within-batch js_b
+    tr_cpu = StreamingCanonicalTransform(seed=42).fit(Y, tf_indices=np.arange(T), device=torch.device("cpu"), batch_ids=batches, n_batches=D)
+    Y64 = Y.astype(np.float64)
+    lp = np.maximum(Y64[:, tr_cpu.pool_mask].sum(axis=1, keepdims=True), 1.0)
+    lgo = np.maximum(lp - Y64 * tr_cpu.pool_mask[None, :], 1.0)
+    ell_g = np.exp(tr_cpu.rho_lib * (np.log(lgo) - tr_cpu.med_log_lgo[None, :]))
+    Y_dm = Y64.copy()
+    E_dm = ell_g.copy()
+    for b in range(D):
+        mb = batches == b
+        Y_dm[mb] -= Y_dm[mb].mean(axis=0, keepdims=True)
+        E_dm[mb] -= E_dm[mb].mean(axis=0, keepdims=True)
+    ev = (E_dm ** 2).sum(axis=0)
+    cv = (Y_dm * E_dm).sum(axis=0)
+    yv = (Y_dm ** 2).sum(axis=0)
+    b_ref = np.where(ev > 1e-8, np.maximum(cv / np.maximum(ev, 1e-8), 0.0), 0.0)
+    rss_ref = np.maximum(yv - 2.0 * b_ref * cv + (b_ref ** 2) * ev, 1e-12)
+    se_ref = np.sqrt((rss_ref / float(N - D - 1)) / np.maximum(ev, 1e-8))
+    t_ref = np.where((ev > 1e-8) & (se_ref > 1e-12), b_ref / np.maximum(se_ref, 1e-12), 0.0)
+    js_ref = np.clip(1.0 - 9.0 / np.maximum(t_ref ** 2, 1e-12), 0.0, 1.0)
+    np.testing.assert_allclose(tr_cpu.js_b, js_ref, atol=1e-10)
+    if torch.cuda.is_available():
+        tr_gpu = StreamingCanonicalTransform(seed=42).fit(Y, tf_indices=np.arange(T), device=torch.device("cuda"), batch_ids=batches, n_batches=D)
+        np.testing.assert_allclose(tr_gpu.js_b, tr_cpu.js_b, atol=1e-5)
+
+    m = nomos.Nomos(device="cpu", seed=42)
+    r = m.fit(Y, tf_names=list(range(T)), batch_key=batches.reshape(-1, 1), compute_fdr=True, fdr_alpha=0.05)
+    tf_js_med = float(np.median(m._internal_["transform"].js_b[:T]))
+    ntf_js_med = float(np.median(m._internal_["transform"].js_b[T:]))
+    assert tf_js_med < 0.1, f"Between-batch depth leaked into TF exposure shrinkage: median js_b={tf_js_med:.3f}"
+    assert ntf_js_med > 0.7, f"Within-batch non-TF exposure shrinkage lost: median js_b={ntf_js_med:.3f}"
+    assert int(r.selected.sum()) == 0, f"Exposure collider called {int(r.selected.sum())} false null edges"
+    assert r.diagnostics["R_epi"] == 0
+    assert float(np.max(np.abs(r.weights[:, :T]))) < 0.05
+
+
 def test_batch_key_centers_cyclic_flow_on_donor_shifts():
     """Regression: Pass 3 cyclic non-Gaussian flow must remove per-batch means when donor_key/batch_key is passed."""
     rng = np.random.default_rng(42)

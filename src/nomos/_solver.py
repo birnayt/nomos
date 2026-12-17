@@ -1323,7 +1323,23 @@ def fit_nomos_core(
 
     N, G = X.shape
     cs = _adaptive_chunk_size(chunk_size, G)
-    transform = StreamingCanonicalTransform(chunk_size=cs, seed=seed).fit(X, tf_indices=tf_idx, device=dev)
+
+    # Exact within-group batch/donor encoding (used by exposure EB, Grams, cyclic flow, and epistasis)
+    batch_ids = None
+    n_batches = 0
+    batch_counts = None
+    batch_uniq = None
+    if batch_labels is not None:
+        b_uniq, b_inv, b_cnt = np.unique(batch_labels, return_inverse=True, return_counts=True)
+        if len(b_cnt) >= 2:
+            batch_uniq = b_uniq
+            batch_ids = b_inv.astype(np.int64)
+            n_batches = len(b_cnt)
+            batch_counts = b_cnt.astype(np.float64)
+
+    transform = StreamingCanonicalTransform(chunk_size=cs, seed=seed).fit(
+        X, tf_indices=tf_idx, device=dev, batch_ids=batch_ids, n_batches=n_batches
+    )
     kappa = transform.kappa_shot
     active_mask = transform.active_mask
     if not np.any(active_mask):
@@ -1348,19 +1364,6 @@ def fit_nomos_core(
     ntf_t = torch.tensor(non_tf_idx, dtype=torch.long, device=dev)
     act_t = torch.tensor(active_mask, dtype=torch.bool, device=dev)
     tf_act_t = torch.tensor(active_mask[tf_idx], dtype=torch.bool, device=dev)
-
-    # Exact within-group batch/donor encoding (for closed-form rank-D Gram downdate!)
-    batch_ids = None
-    n_batches = 0
-    batch_counts = None
-    batch_uniq = None
-    if batch_labels is not None:
-        b_uniq, b_inv, b_cnt = np.unique(batch_labels, return_inverse=True, return_counts=True)
-        if len(b_cnt) >= 2:
-            batch_uniq = b_uniq
-            batch_ids = b_inv.astype(np.int64)
-            n_batches = len(b_cnt)
-            batch_counts = b_cnt.astype(np.float64)
 
     # Balanced group-aware split mask for Mirror e-BH, epistasis CV, and cyclic CV
     eff_split_labels = split_labels if split_labels is not None else (batch_labels if n_batches > 0 else None)
